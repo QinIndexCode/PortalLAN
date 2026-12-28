@@ -1,0 +1,120 @@
+use portallan_ffi::{
+    AndroidKeystoreBridge, AndroidSpaceBridge, ByteStreamReader, FfiError, FfiSpaceInfo,
+    PortalLanClient,
+};
+use std::sync::{Arc, Mutex};
+
+struct MemKeystore(Arc<Mutex<Option<Vec<u8>>>>);
+impl AndroidKeystoreBridge for MemKeystore {
+    fn load_wrapped_vault(&self) -> Option<Vec<u8>> {
+        self.0.lock().unwrap().clone()
+    }
+    fn save_wrapped_vault(&self, data: Vec<u8>) -> Result<(), FfiError> {
+        *self.0.lock().unwrap() = Some(data);
+        Ok(())
+    }
+}
+
+struct FakeSpace;
+impl AndroidSpaceBridge for FakeSpace {
+    fn query_space(&self, _path: String) -> FfiSpaceInfo {
+        FfiSpaceInfo {
+            volume_key: "internal".into(),
+            total_bytes: 128 * 1024 * 1024 * 1024,
+            available_bytes: 32 * 1024 * 1024 * 1024,
+            is_system_volume: true,
+        }
+    }
+}
+
+struct MemStreamReader {
+    data: Vec<u8>,
+    pos: Mutex<usize>,
+}
+impl ByteStreamReader for MemStreamReader {
+    fn read_chunk(&self, max_len: u32) -> Result<Vec<u8>, FfiError> {
+        let mut p = self.pos.lock().unwrap();
+        if *p >= self.data.len() {
+            return Ok(Vec::new());
+        }
+        let end = (*p + max_len as usize).min(self.data.len());
+        let out = self.data[*p..end].to_vec();
+        *p = end;
+        Ok(out)
+    }
+}
+
+#[test]
+fn ffi_client_pairing_stream_and_local_mcp() {
+    let cfg_a = tempfile::tempdir().unwrap();
+    let recv_a = tempfile::tempdir().unwrap();
+    let cfg_b = tempfile::tempdir().unwrap();
+    let recv_b = tempfile::tempdir().unwrap();
+
+    let a = PortalLanClient::new(
+        "Android-A".into(),
+        cfg_a.path().display().to_string(),
+        recv_a.path().display().to_string(),
+        0,
+        0,
+        false,
+        Box::new(MemKeystore(Arc::new(Mutex::new(None)))),
+        Box::new(FakeSpace),
+        None,
+    )
+    .unwrap();
+    let b = PortalLanClient::new(
+        "PC-B".into(),
+        cfg_b.path().display().to_string(),
+        recv_b.path().display().to_string(),
+        0,
+        0,
+        false,
+        Box::new(MemKeystore(Arc::new(Mutex::new(None)))),
+        Box::new(FakeSpace),
+        None,
+    )
+    .unwrap();
+
+    a.start().unwrap();
+    b.start().unwrap();
+
+    let qr = b
+        .create_qr_pairing(vec!["127.0.0.1".into()], 60)
+        .unwrap();
+    let paired = a.pair_via_qr(qr.uri).unwrap();
+    assert_eq!(paired.device_id, b.device_id());
+
+    // Unknown-length callback stream sent to PC Agent Inbox!
+    let payload: Vec<u8> = (0..150_000).map(|i| (i % 251) as u8).collect();
+    let res = a
+        .send_byte_stream(
+            b.device_id(),
+            "camera_share.bin".into(),
+            None,
+            Box::new(MemStreamReader {
+                data: payload.clone(),
+                pos: Mutex::new(0),
+            }),
+            "agent_inbox".into(),
+        )
+        .unwrap();
+    assert_eq!(res.completed_count, 1);
+    assert_eq!(res.failed_count, 0);
+    assert_eq!(
+        std::fs::read(recv_b.path().join("agent-inbox").join("camera_share.bin")).unwrap(),
+        payload
+    );
+
+    // Space summary reflects 2% of 128 GiB clamped to [2 GiB, 5 GiB].
+    let space = a.volume_space_summary().unwrap();
+    assert!(space.watermark_bytes >= 2 * 1024 * 1024 * 1024);
+
+    // Android optional local 127.0.0.1 MCP server starts and stops cleanly.
+    let mcp = a.start_local_mcp(0, vec![]).unwrap();
+    assert!(mcp.url.starts_with("http://127.0.0.1:"));
+    a.stop_local_mcp();
+
+    a.stop();
+    b.stop();
+}

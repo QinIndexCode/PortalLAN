@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Square A (upper-left device frame, warm stone) -->
+    <path
+        android:pathData="M35.0,28.0 H56.0 A7,7 0 0 1 63.0,35.0 V56.0 A7,7 0 0 1 56.0,63.0 H35.0 A7,7 0 0 1 28.0,56.0 V35.0 A7,7 0 0 1 35.0,28.0 Z"
+        android:strokeWidth="4.4"
+        android:strokeColor="#8D8A82" />
+    <!-- Square B (lower-right device frame, soft alabaster) -->
+    <path
+        android:pathData="M52.0,45.0 H73.0 A7,7 0 0 1 80.0,52.0 V73.0 A7,7 0 0 1 73.0,80.0 H52.0 A7,7 0 0 1 45.0,73.0 V52.0 A7,7 0 0 1 52.0,45.0 Z"
+        android:strokeWidth="4.4"
+        android:strokeColor="#F2F1EC" />
+    <!-- Filled shared portal intersection -->
+    <path
+        android:fillColor="#F2F1EC"
+        android:pathData="M51.5,45.0 H63.0 V56.5 A6.5,6.5 0 0 1 56.5,63.0 H45.0 V51.5 A6.5,6.5 0 0 1 51.5,45.0 Z" />
+</vector>

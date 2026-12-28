@@ -1,0 +1,29 @@
+[package]
+name = "portallan-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+name = "portallan_ffi"
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+
+[dependencies]
+async-trait.workspace = true
+portallan-core.workspace = true
+portallan-crypto.workspace = true
+portallan-mcp.workspace = true
+portallan-proto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+uniffi = { version = "0.28", features = ["cli"] }
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

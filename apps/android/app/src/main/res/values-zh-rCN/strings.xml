@@ -1,0 +1,97 @@
+<resources>
+    <string name="app_name">PortalLAN</string>
+    <string name="initializing_node">初始化节点…</string>
+    <string name="toggle_theme">切换主题</string>
+    <string name="settings">设置</string>
+    <string name="back">返回</string>
+    <string name="cancel">取消</string>
+    <string name="more_actions">更多操作</string>
+    <string name="online">在线</string>
+    <string name="offline">离线</string>
+
+    <string name="action_scan_pair">扫码配对</string>
+    <string name="action_my_qr">二维码</string>
+    <string name="action_direct">直连</string>
+    <string name="scan_prompt">扫描 Windows 端 PortalLAN 二维码</string>
+
+    <string name="paired_devices">已配对设备</string>
+    <string name="online_ratio">%1$d / %2$d 在线</string>
+    <string name="empty_devices_title">尚未配对设备</string>
+    <string name="empty_devices_hint">打开 Windows 端 PortalLAN 开启二维码，扫码一次即可长期免扫码直连。</string>
+    <string name="empty_devices_cta">立即扫码配对 →</string>
+
+    <string name="send">发送</string>
+    <string name="send_clipboard">发送剪贴板</string>
+    <string name="reconnect_last">重连上次地址</string>
+    <string name="allow_agent">允许 AI Agent 发送</string>
+    <string name="deny_agent">禁止 AI Agent 发送</string>
+    <string name="unpair">解除配对</string>
+
+    <string name="recent_transfers">近期传输</string>
+    <string name="records_count">%1$d 条</string>
+    <string name="no_transfers">暂无传输记录 · 从相册、微信或文件管理器点「分享 / 打开方式」即可直发</string>
+    <string name="status_delivered">已送达</string>
+    <string name="status_cancelled">已取消</string>
+    <string name="status_failed">失败</string>
+    <string name="mcp_off">MCP OFF</string>
+
+    <string name="qr_sheet_title">配对二维码</string>
+    <string name="qr_sheet_hint">使用另一台 PortalLAN 设备扫描此码绑定长期公钥，后续免扫码直连。</string>
+    <string name="qr_cd">配对二维码</string>
+
+    <string name="manual_title">手动 IP:Port 直连</string>
+    <string name="manual_hint">适用于公司、校园或酒店 Wi-Fi 开启 AP 隔离导致组播发现失效的场景。</string>
+    <string name="manual_format_err">格式示例：192.168.1.10:41900</string>
+    <string name="manual_timeout_err">连接超时，请检查防火墙与网段</string>
+    <string name="manual_connecting">连接中…</string>
+    <string name="manual_pair_btn">直连配对</string>
+
+    <string name="toast_paired">已配对 · %1$s</string>
+    <string name="toast_pair_failed">配对失败 · %1$s</string>
+    <string name="toast_unknown_error">未知错误</string>
+    <string name="toast_streaming_sent">已开始流式发送</string>
+    <string name="toast_standby_on">已开启常驻待命</string>
+    <string name="toast_standby_off">已切换为前台在线</string>
+    <string name="toast_mcp_on">本地 MCP 已启用</string>
+    <string name="toast_mcp_off">本地 MCP 已关闭</string>
+    <string name="toast_token_copied">已复制 Bearer Token</string>
+    <string name="toast_freed">已释放 %1$s</string>
+    <string name="toast_probed">已发送 %1$d 个匿名探测信标</string>
+    <string name="toast_clipboard_empty">剪贴板为空</string>
+    <string name="toast_clipboard_sent">已发送剪贴板 → %1$s</string>
+    <string name="toast_send_failed">发送失败，请确认对端在线</string>
+    <string name="toast_reconnected">已重连 %1$s</string>
+    <string name="toast_reconnect_failed">暂时无法直连</string>
+    <string name="toast_revoked">已解除配对 · %1$s</string>
+
+    <string name="section_connection">连接与保活</string>
+    <string name="standby_title">常驻待命模式</string>
+    <string name="standby_subtitle">前台服务保持锁屏可达</string>
+    <string name="battery_title">关闭电池优化指引</string>
+    <string name="battery_subtitle">避免系统在息屏后冻结连接</string>
+    <string name="probe_title">立即探测已配对设备</string>
+    <string name="probe_subtitle">仅在探测窗口按需持有组播锁</string>
+
+    <string name="section_mcp">本地 AI / MCP</string>
+    <string name="mcp_endpoint_title">本地 MCP 端点</string>
+    <string name="mcp_endpoint_subtitle">仅供本机手机 AI Agent 调用</string>
+    <string name="copy_token_title">复制 Bearer Token</string>
+    <string name="copy_token_subtitle">本地鉴权凭证，请勿泄露</string>
+
+    <string name="section_storage">存储与安全水位线</string>
+    <string name="device_storage">机身存储空间</string>
+    <string name="available_bytes">可用 %1$s</string>
+    <string name="storage_watermark_total">安全水位线 %1$s · 总额 %2$s</string>
+    <string name="cleanup_orphans_title">清理孤儿临时缓存</string>
+    <string name="cleanup_orphans_subtitle">可释放 %1$s</string>
+
+    <string name="section_general">通用</string>
+    <string name="language_title">界面语言</string>
+    <string name="language_system">跟随系统</string>
+
+    <string name="sheet_title">PortalLAN 快速直发</string>
+    <string name="sheet_count">%1$d 项</string>
+    <string name="sheet_inbox_title">发给 %1$s · Agent Inbox</string>
+    <string name="sheet_inbox_subtitle">[MCP] 写入隔离收件箱供电脑 Agent 读取</string>
+    <string name="sheet_no_devices">尚未配对设备，请先打开 PortalLAN 配对</string>
+</resources>

@@ -1,0 +1,97 @@
+<resources>
+    <string name="app_name">PortalLAN</string>
+    <string name="initializing_node">Initializing node…</string>
+    <string name="toggle_theme">Toggle theme</string>
+    <string name="settings">Settings</string>
+    <string name="back">Back</string>
+    <string name="cancel">Cancel</string>
+    <string name="more_actions">More actions</string>
+    <string name="online">Online</string>
+    <string name="offline">Offline</string>
+
+    <string name="action_scan_pair">Scan QR</string>
+    <string name="action_my_qr">My QR</string>
+    <string name="action_direct">Direct</string>
+    <string name="scan_prompt">Scan PortalLAN QR code on Windows</string>
+
+    <string name="paired_devices">Paired Devices</string>
+    <string name="online_ratio">%1$d / %2$d online</string>
+    <string name="empty_devices_title">No paired devices yet</string>
+    <string name="empty_devices_hint">Open PortalLAN on Windows to show a QR code. Scan once to transfer directly forever.</string>
+    <string name="empty_devices_cta">Scan to pair →</string>
+
+    <string name="send">Send</string>
+    <string name="send_clipboard">Send clipboard</string>
+    <string name="reconnect_last">Reconnect last address</string>
+    <string name="allow_agent">Allow AI Agent send</string>
+    <string name="deny_agent">Disallow AI Agent send</string>
+    <string name="unpair">Unpair</string>
+
+    <string name="recent_transfers">Recent Transfers</string>
+    <string name="records_count">%1$d items</string>
+    <string name="no_transfers">No transfers yet · Use Share or Open with from any app</string>
+    <string name="status_delivered">Delivered</string>
+    <string name="status_cancelled">Cancelled</string>
+    <string name="status_failed">Failed</string>
+    <string name="mcp_off">MCP OFF</string>
+
+    <string name="qr_sheet_title">Pairing QR Code</string>
+    <string name="qr_sheet_hint">Scan with another PortalLAN device to bind long-term keys.</string>
+    <string name="qr_cd">Pairing QR Code</string>
+
+    <string name="manual_title">Manual IP:Port Connect</string>
+    <string name="manual_hint">Useful on corporate, campus, or hotel Wi-Fi with AP isolation.</string>
+    <string name="manual_format_err">Example format: 192.168.1.10:41900</string>
+    <string name="manual_timeout_err">Connection timed out. Check firewall and subnet.</string>
+    <string name="manual_connecting">Connecting…</string>
+    <string name="manual_pair_btn">Connect &amp; Pair</string>
+
+    <string name="toast_paired">Paired · %1$s</string>
+    <string name="toast_pair_failed">Pairing failed · %1$s</string>
+    <string name="toast_unknown_error">Unknown error</string>
+    <string name="toast_streaming_sent">Streaming send started</string>
+    <string name="toast_standby_on">Standby mode enabled</string>
+    <string name="toast_standby_off">Switched to foreground mode</string>
+    <string name="toast_mcp_on">Local MCP enabled</string>
+    <string name="toast_mcp_off">Local MCP disabled</string>
+    <string name="toast_token_copied">Bearer token copied</string>
+    <string name="toast_freed">Freed %1$s</string>
+    <string name="toast_probed">Sent %1$d stealth probe beacon(s)</string>
+    <string name="toast_clipboard_empty">Clipboard is empty</string>
+    <string name="toast_clipboard_sent">Clipboard sent → %1$s</string>
+    <string name="toast_send_failed">Send failed. Ensure peer is online.</string>
+    <string name="toast_reconnected">Reconnected to %1$s</string>
+    <string name="toast_reconnect_failed">Cannot connect right now</string>
+    <string name="toast_revoked">Unpaired · %1$s</string>
+
+    <string name="section_connection">Connection &amp; Keep-Alive</string>
+    <string name="standby_title">Standby Mode</string>
+    <string name="standby_subtitle">Foreground service keeps screen-off receive reachable</string>
+    <string name="battery_title">Disable Battery Optimization</string>
+    <string name="battery_subtitle">Prevent OEM systems from freezing sockets while locked</string>
+    <string name="probe_title">Probe Paired Devices Now</string>
+    <string name="probe_subtitle">Holds MulticastLock only during active probe window</string>
+
+    <string name="section_mcp">Local AI / MCP</string>
+    <string name="mcp_endpoint_title">Local MCP Endpoint</string>
+    <string name="mcp_endpoint_subtitle">Accessible only to local on-device AI Agents</string>
+    <string name="copy_token_title">Copy Bearer Token</string>
+    <string name="copy_token_subtitle">Local auth credential — keep private</string>
+
+    <string name="section_storage">Storage &amp; Safety Watermark</string>
+    <string name="device_storage">Device Storage</string>
+    <string name="available_bytes">Free %1$s</string>
+    <string name="storage_watermark_total">Watermark %1$s · Total %2$s</string>
+    <string name="cleanup_orphans_title">Clean Orphan Temp Cache</string>
+    <string name="cleanup_orphans_subtitle">Reclaimable %1$s</string>
+
+    <string name="section_general">General</string>
+    <string name="language_title">Language</string>
+    <string name="language_system">Follow System</string>
+
+    <string name="sheet_title">PortalLAN Quick Send</string>
+    <string name="sheet_count">%1$d item(s)</string>
+    <string name="sheet_inbox_title">Send to %1$s · Agent Inbox</string>
+    <string name="sheet_inbox_subtitle">[MCP] Write to isolated inbox for PC Agent</string>
+    <string name="sheet_no_devices">No paired devices yet. Open PortalLAN to pair first.</string>
+</resources>

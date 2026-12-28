@@ -1,0 +1,126 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows x64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target\napps/desktop/src-tauri -> apps/desktop/src-tauri/target"
+
+      - name: Build frontend
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build:desktop
+
+      - name: Build release binaries
+        run: |
+          cargo build --release -p portallan-mcp-bridge
+          cargo build --release --manifest-path apps/desktop/src-tauri/Cargo.toml
+
+      - name: Package Windows archive
+        shell: pwsh
+        run: |
+          $tag = if ($env:GITHUB_REF_NAME -match '^v') { $env:GITHUB_REF_NAME } else { 'dev' }
+          $dir = "pkg-win"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          Copy-Item apps/desktop/src-tauri/target/release/portallan-desktop.exe $dir/
+          Copy-Item target/release/portallan-mcp-bridge.exe $dir/
+          Copy-Item LICENSE, README.md, README.zh-CN.md $dir/
+          Compress-Archive -Path "$dir/*" -DestinationPath "PortalLAN-$tag-windows-x64.zip" -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-release
+          path: PortalLAN-*-windows-x64.zip
+
+  build-android:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK & NDK
+        run: sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;27.1.12297006"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: android-ffi
+
+      - name: Cross-compile libportallan_ffi.so
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_SDK_ROOT }}/ndk/27.1.12297006
+        run: |
+          cargo ndk -t arm64-v8a -t x86_64 \
+            -o apps/android/core-bridge/src/main/jniLibs \
+            build --release -p portallan-ffi
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Build installable APK (debug-signed until release keystore secrets are added)
+        working-directory: apps/android
+        run: |
+          gradle :app:assembleDebug --no-daemon
+          TAG="${GITHUB_REF_NAME:-dev}"
+          cp app/build/outputs/apk/debug/app-debug.apk "../../PortalLAN-${TAG}-android-universal.apk"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-release
+          path: PortalLAN-*-android-universal.apk
+
+  publish-release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-windows, build-android]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+          path: release-assets
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-assets/*

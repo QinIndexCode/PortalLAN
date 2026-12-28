@@ -1,0 +1,817 @@
+uniffi::setup_scaffolding!();
+
+use portallan_core::storage::{
+    db::{now_unix, ReceivePolicy, StateDb},
+    LocalFsReceiveStorage, ReceiveStorage, SpaceProvider, StorageError, VolumeSpaceInfo,
+};
+use portallan_core::transfer::{FileSendOutcome, SendItem, SendSource};
+use portallan_core::{NodeConfig, NodeEvent, PortalNode};
+use portallan_crypto::identity::short_fingerprint_for_id;
+use portallan_crypto::{CryptoError, KeystoreVault, SecretVaultData};
+use portallan_mcp::{GuardPolicy, McpServer, McpServerHandle, McpState};
+use portallan_proto::message::{DeviceKind, ReceiveDestination, TransferSource};
+use portallan_proto::ORPHAN_PART_TTL_SECS;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use tokio::io::{AsyncRead, ReadBuf};
+use tokio::runtime::Runtime;
+
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+pub enum FfiError {
+    #[error("{msg}")]
+    Core { msg: String },
+    #[error("unsupported on this platform: {msg}")]
+    Unsupported { msg: String },
+}
+
+impl From<String> for FfiError {
+    fn from(msg: String) -> Self {
+        Self::Core { msg }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiSpaceInfo {
+    pub volume_key: String,
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+    pub is_system_volume: bool,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiSpaceSummary {
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+    pub watermark_bytes: u64,
+    pub reclaimable_orphan_bytes: u64,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiDeviceInfo {
+    pub device_id: String,
+    pub alias: String,
+    pub device_kind: String,
+    pub short_fingerprint: String,
+    pub online: bool,
+    pub last_addr: Option<String>,
+    pub last_seen_unix: i64,
+    pub receive_policy: String,
+    pub agent_send_allowed: bool,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiQrTicket {
+    pub uri: String,
+    pub candidate_ips: Vec<String>,
+    pub port: u16,
+    pub expires_at_unix: u64,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiMcpInfo {
+    pub url: String,
+    pub token: String,
+    pub config_path: String,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiTransferSummary {
+    pub id: String,
+    pub peer_device_id: String,
+    pub direction: String,
+    pub rel_path: String,
+    pub final_path: Option<String>,
+    pub size_bytes: u64,
+    pub status: String,
+    pub source: String,
+    pub destination: String,
+    pub created_at_unix: i64,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiSendResult {
+    pub batch_id: String,
+    pub completed_count: u32,
+    pub failed_count: u32,
+    pub cancelled_count: u32,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiEvent {
+    pub kind: String, // "peer_connected" | "peer_disconnected" | "file_received" | "text_received"
+    pub peer_device_id: String,
+    pub primary_text: String,
+    pub secondary_text: Option<String>,
+    pub bytes: u64,
+    pub destination: String,
+    pub source: String,
+    pub as_clipboard: bool,
+}
+
+/// Implemented in Kotlin using Android Keystore AES-256-GCM (StrongBox preferred, TEE fallback)
+/// wrapping the Rust SecretVaultData envelope inside `noBackupFilesDir`.
+#[uniffi::export(callback_interface)]
+pub trait AndroidKeystoreBridge: Send + Sync {
+    fn load_wrapped_vault(&self) -> Option<Vec<u8>>;
+    fn save_wrapped_vault(&self, data: Vec<u8>) -> Result<(), FfiError>;
+}
+
+/// Implemented in Kotlin using `StorageManager.getAllocatableBytes` (fallback `StatFs.availableBytes`).
+#[uniffi::export(callback_interface)]
+pub trait AndroidSpaceBridge: Send + Sync {
+    fn query_space(&self, path: String) -> FfiSpaceInfo;
+}
+
+/// Implemented in Kotlin to stream `content://` URIs when `openFileDescriptor().detachFd()` is unavailable.
+#[uniffi::export(callback_interface)]
+pub trait ByteStreamReader: Send + Sync {
+    fn read_chunk(&self, max_len: u32) -> Result<Vec<u8>, FfiError>;
+}
+
+/// Optional Kotlin callback to atomically publish a verified staged file into `MediaStore.Downloads` (`IS_PENDING=1->0`).
+#[uniffi::export(callback_interface)]
+pub trait AndroidEventSink: Send + Sync {
+    fn on_event(&self, event: FfiEvent);
+}
+
+struct BridgedVault {
+    bridge: Box<dyn AndroidKeystoreBridge>,
+}
+
+impl KeystoreVault for BridgedVault {
+    fn load(&self) -> Result<Option<SecretVaultData>, CryptoError> {
+        let Some(raw) = self.bridge.load_wrapped_vault() else {
+            return Ok(None);
+        };
+        let parsed: SecretVaultData = serde_json::from_slice(&raw)
+            .map_err(|e| CryptoError::Vault(format!("invalid wrapped vault JSON: {e}")))?;
+        Ok(Some(parsed))
+    }
+
+    fn save(&self, data: &SecretVaultData) -> Result<(), CryptoError> {
+        let raw = serde_json::to_vec(data)
+            .map_err(|e| CryptoError::Vault(format!("failed serializing vault: {e}")))?;
+        self.bridge
+            .save_wrapped_vault(raw)
+            .map_err(|e| CryptoError::Vault(e.to_string()))
+    }
+}
+
+struct BridgedSpaceProvider {
+    bridge: Box<dyn AndroidSpaceBridge>,
+}
+
+impl SpaceProvider for BridgedSpaceProvider {
+    fn query_space(&self, path: &Path) -> Result<VolumeSpaceInfo, StorageError> {
+        let info = self.bridge.query_space(path.display().to_string());
+        Ok(VolumeSpaceInfo {
+            volume_key: info.volume_key,
+            total_bytes: info.total_bytes,
+            available_bytes: info.available_bytes,
+            is_system_volume: info.is_system_volume,
+        })
+    }
+}
+
+struct CallbackAsyncReader {
+    reader: Arc<Box<dyn ByteStreamReader>>,
+    pending: Vec<u8>,
+    offset: usize,
+    eof: bool,
+}
+
+impl CallbackAsyncReader {
+    fn new(reader: Box<dyn ByteStreamReader>) -> Self {
+        Self {
+            reader: Arc::new(reader),
+            pending: Vec::new(),
+            offset: 0,
+            eof: false,
+        }
+    }
+}
+
+impl AsyncRead for CallbackAsyncReader {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.offset < self.pending.len() {
+            let take = (self.pending.len() - self.offset).min(buf.remaining());
+            buf.put_slice(&self.pending[self.offset..self.offset + take]);
+            self.offset += take;
+            return Poll::Ready(Ok(()));
+        }
+        if self.eof {
+            return Poll::Ready(Ok(()));
+        }
+        let max_len = buf.remaining().max(1).min(64 * 1024) as u32;
+        match self.reader.read_chunk(max_len) {
+            Ok(chunk) if chunk.is_empty() => {
+                self.eof = true;
+                Poll::Ready(Ok(()))
+            }
+            Ok(chunk) => {
+                let take = chunk.len().min(buf.remaining());
+                buf.put_slice(&chunk[..take]);
+                self.pending = chunk;
+                self.offset = take;
+                Poll::Ready(Ok(()))
+            }
+            Err(e) => Poll::Ready(Err(io::Error::other(e.to_string()))),
+        }
+    }
+}
+
+fn parse_destination(s: &str) -> ReceiveDestination {
+    if s == "agent_inbox" {
+        ReceiveDestination::AgentInbox
+    } else {
+        ReceiveDestination::Default
+    }
+}
+
+fn parse_source(s: &str) -> TransferSource {
+    if s == "mcp" {
+        TransferSource::Mcp
+    } else {
+        TransferSource::User
+    }
+}
+
+fn kind_to_str(k: DeviceKind) -> String {
+    match k {
+        DeviceKind::Windows => "windows",
+        DeviceKind::Android => "android",
+        DeviceKind::Linux => "linux",
+        DeviceKind::MacOs => "mac_os",
+        DeviceKind::Other => "other",
+    }
+    .to_string()
+}
+
+fn policy_to_str(p: ReceivePolicy) -> String {
+    match p {
+        ReceivePolicy::Ask => "ask",
+        ReceivePolicy::Auto => "auto",
+        ReceivePolicy::Reject => "reject",
+    }
+    .to_string()
+}
+
+fn dest_to_str(d: ReceiveDestination) -> String {
+    match d {
+        ReceiveDestination::Default => "default",
+        ReceiveDestination::AgentInbox => "agent_inbox",
+    }
+    .to_string()
+}
+
+fn source_to_str(s: TransferSource) -> String {
+    match s {
+        TransferSource::User => "user",
+        TransferSource::Mcp => "mcp",
+    }
+    .to_string()
+}
+
+fn summarize_batch(batch_id: String, res: Result<portallan_core::BatchSendResult, portallan_core::CoreError>) -> Result<FfiSendResult, FfiError> {
+    let b = res.map_err(|e| FfiError::Core { msg: e.to_string() })?;
+    let mut completed = 0u32;
+    let mut failed = 0u32;
+    let mut cancelled = 0u32;
+    let mut notes = Vec::new();
+    for o in b.outcomes {
+        match o {
+            FileSendOutcome::Completed { final_name, .. } => {
+                completed += 1;
+                notes.push(format!("ok:{final_name}"));
+            }
+            FileSendOutcome::SkippedDuplicate { rel_path, .. } => {
+                completed += 1;
+                notes.push(format!("dup:{rel_path}"));
+            }
+            FileSendOutcome::Cancelled { reason, .. } => {
+                cancelled += 1;
+                notes.push(format!("cancel:{reason}"));
+            }
+            FileSendOutcome::Rejected { reason, .. } => {
+                failed += 1;
+                notes.push(format!("reject:{reason:?}"));
+            }
+            FileSendOutcome::Failed { error, .. } => {
+                failed += 1;
+                notes.push(format!("err:{error:?}"));
+            }
+        }
+    }
+    Ok(FfiSendResult {
+        batch_id,
+        completed_count: completed,
+        failed_count: failed,
+        cancelled_count: cancelled,
+        message: notes.join("; "),
+    })
+}
+
+#[derive(uniffi::Object)]
+pub struct PortalLanClient {
+    rt: Runtime,
+    node: Arc<PortalNode>,
+    config_dir: PathBuf,
+    event_queue: Arc<Mutex<Vec<FfiEvent>>>,
+    mcp_handle: Mutex<Option<McpServerHandle>>,
+    mcp_state: Mutex<Option<Arc<McpState>>>,
+}
+
+#[uniffi::export]
+impl PortalLanClient {
+    #[uniffi::constructor]
+    pub fn new(
+        device_name: String,
+        config_dir: String,
+        staging_receive_dir: String,
+        preferred_tcp_port: u16,
+        preferred_udp_port: u16,
+        enable_udp_discovery: bool,
+        keystore: Box<dyn AndroidKeystoreBridge>,
+        space_bridge: Box<dyn AndroidSpaceBridge>,
+        event_sink: Option<Box<dyn AndroidEventSink>>,
+    ) -> Result<Arc<Self>, FfiError> {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .map_err(|e| FfiError::Core { msg: e.to_string() })?;
+
+        let cfg_path = PathBuf::from(&config_dir);
+        std::fs::create_dir_all(&cfg_path).map_err(|e| FfiError::Core { msg: e.to_string() })?;
+        let db = StateDb::open(&cfg_path.join("state.db"))
+            .map_err(|e| FfiError::Core { msg: e.to_string() })?;
+        let _ = db.prune_expired_pending(now_unix());
+
+        let space_provider: Arc<dyn SpaceProvider> = Arc::new(BridgedSpaceProvider {
+            bridge: space_bridge,
+        });
+        let storage: Arc<dyn ReceiveStorage> = Arc::new(
+            LocalFsReceiveStorage::with_space_provider(PathBuf::from(staging_receive_dir), space_provider)
+                .map_err(|e| FfiError::Core { msg: e.to_string() })?,
+        );
+        let _ = storage.cleanup_orphans(ORPHAN_PART_TTL_SECS);
+
+        let vault = Arc::new(BridgedVault { bridge: keystore });
+        let cfg = NodeConfig {
+            device_name,
+            device_kind: DeviceKind::Android,
+            bind_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            preferred_tcp_port,
+            enable_udp_discovery,
+            udp_port: preferred_udp_port,
+            guest_web_enabled: false,
+        };
+        let node = Arc::new(
+            PortalNode::new(cfg, vault, db, storage)
+                .map_err(|e| FfiError::Core { msg: e.to_string() })?,
+        );
+
+        let event_queue = Arc::new(Mutex::new(Vec::<FfiEvent>::new()));
+        let eq_bg = event_queue.clone();
+        let mut rx = node.subscribe();
+        let sink_arc: Option<Arc<Box<dyn AndroidEventSink>>> = event_sink.map(Arc::new);
+        rt.spawn(async move {
+            while let Ok(ev) = rx.recv().await {
+                let ffi_ev = match ev {
+                    NodeEvent::PeerConnected { device_id } => FfiEvent {
+                        kind: "peer_connected".into(),
+                        peer_device_id: device_id,
+                        primary_text: String::new(),
+                        secondary_text: None,
+                        bytes: 0,
+                        destination: "default".into(),
+                        source: "user".into(),
+                        as_clipboard: false,
+                    },
+                    NodeEvent::PeerDisconnected { device_id } => FfiEvent {
+                        kind: "peer_disconnected".into(),
+                        peer_device_id: device_id,
+                        primary_text: String::new(),
+                        secondary_text: None,
+                        bytes: 0,
+                        destination: "default".into(),
+                        source: "user".into(),
+                        as_clipboard: false,
+                    },
+                    NodeEvent::FileReceived {
+                        peer_device_id,
+                        final_path,
+                        final_name,
+                        bytes_received,
+                        destination,
+                        source,
+                        ..
+                    } => FfiEvent {
+                        kind: "file_received".into(),
+                        peer_device_id,
+                        primary_text: final_path.display().to_string(),
+                        secondary_text: Some(final_name),
+                        bytes: bytes_received,
+                        destination: dest_to_str(destination),
+                        source: source_to_str(source),
+                        as_clipboard: false,
+                    },
+                    NodeEvent::TextReceived {
+                        peer_device_id,
+                        text,
+                        as_clipboard,
+                        source,
+                        ..
+                    } => FfiEvent {
+                        kind: "text_received".into(),
+                        peer_device_id,
+                        primary_text: text,
+                        secondary_text: None,
+                        bytes: 0,
+                        destination: "default".into(),
+                        source: source_to_str(source),
+                        as_clipboard,
+                    },
+                    NodeEvent::RekeyCompleted { peer_device_id } => FfiEvent {
+                        kind: "rekey_completed".into(),
+                        peer_device_id,
+                        primary_text: String::new(),
+                        secondary_text: None,
+                        bytes: 0,
+                        destination: "default".into(),
+                        source: "user".into(),
+                        as_clipboard: false,
+                    },
+                };
+                if let Some(ref s) = sink_arc {
+                    s.on_event(ffi_ev.clone());
+                }
+                let mut q = eq_bg.lock().unwrap();
+                if q.len() >= 128 {
+                    q.remove(0);
+                }
+                q.push(ffi_ev);
+            }
+        });
+
+        Ok(Arc::new(Self {
+            rt,
+            node,
+            config_dir: cfg_path,
+            event_queue,
+            mcp_handle: Mutex::new(None),
+            mcp_state: Mutex::new(None),
+        }))
+    }
+
+    pub fn start(&self) -> Result<String, FfiError> {
+        self.rt
+            .block_on(self.node.start())
+            .map(|a| a.to_string())
+            .map_err(|e| FfiError::Core { msg: e.to_string() })
+    }
+
+    pub fn stop(&self) {
+        self.stop_local_mcp();
+        self.rt.block_on(self.node.shutdown());
+    }
+
+    pub fn device_id(&self) -> String {
+        self.node.device_id_hex()
+    }
+
+    pub fn short_fingerprint(&self) -> String {
+        self.node.short_fingerprint()
+    }
+
+    pub fn local_port(&self) -> u16 {
+        self.rt
+            .block_on(self.node.local_addr())
+            .map(|a| a.port())
+            .unwrap_or(0)
+    }
+
+    pub fn open_pair_window(&self, duration_secs: u64) {
+        self.rt
+            .block_on(self.node.open_pair_window(duration_secs, false));
+    }
+
+    pub fn close_pair_window(&self) {
+        self.rt.block_on(self.node.close_pair_window());
+    }
+
+    pub fn create_qr_pairing(&self, candidate_ips: Vec<String>, ttl_secs: u64) -> Result<FfiQrTicket, FfiError> {
+        let ips: Vec<IpAddr> = candidate_ips
+            .into_iter()
+            .filter_map(|s| s.parse().ok())
+            .collect();
+        let override_ips = if ips.is_empty() { None } else { Some(ips) };
+        let ticket = self
+            .rt
+            .block_on(self.node.create_qr_pairing(override_ips, ttl_secs))
+            .map_err(|e| FfiError::Core { msg: e.to_string() })?;
+        Ok(FfiQrTicket {
+            uri: ticket.uri,
+            candidate_ips: ticket.payload.ips,
+            port: ticket.payload.port,
+            expires_at_unix: ticket.payload.exp,
+        })
+    }
+
+    pub fn pair_via_qr(&self, qr_uri: String) -> Result<FfiDeviceInfo, FfiError> {
+        let rec = self
+            .rt
+            .block_on(self.node.pair_via_qr(&qr_uri))
+            .map_err(|e| FfiError::Core { msg: e.to_string() })?;
+        let online = self.rt.block_on(self.node.is_peer_online(&rec.device_id));
+        Ok(record_to_ffi(rec, online))
+    }
+
+    pub fn pair_via_manual_sas(&self, addr: String, confirm: bool) -> Result<String, FfiError> {
+        let sock: SocketAddr = addr
+            .parse()
+            .map_err(|_| FfiError::Core { msg: "invalid IP:Port".into() })?;
+        let (rec, sas) = self
+            .rt
+            .block_on(self.node.pair_via_sas(sock, |_| confirm))
+            .map_err(|e| FfiError::Core { msg: e.to_string() })?;
+        Ok(format!("{}|{sas}", rec.alias))
+    }
+
+    pub fn connect_paired(&self, peer_device_id: String, override_addr: Option<String>) -> Result<(), FfiError> {
+        let addr = override_addr.and_then(|s| s.parse().ok());
+        self.rt
+            .block_on(self.node.connect_paired(&peer_device_id, addr))
+            .map_err(|e| FfiError::Core { msg: e.to_string() })
+    }
+
+    pub fn probe_discovery_once(&self) -> u32 {
+        self.rt.block_on(self.node.probe_discovery_once()) as u32
+    }
+
+    pub fn list_paired_devices(&self) -> Result<Vec<FfiDeviceInfo>, FfiError> {
+        let list = self
+            .node
+            .db()
+            .list_paired_devices()
+            .map_err(|e| FfiError::Core { msg: e.to_string() })?;
+        let mut out = Vec::with_capacity(list.len());
+        for d in list {
+            let online = self.rt.block_on(self.node.is_peer_online(&d.device_id));
+            out.push(record_to_ffi(d, online));
+        }
+        Ok(out)
+    }
+
+    pub fn set_agent_send_allowed(&self, device_id: String, allowed: bool) -> Result<(), FfiError> {
+        self.node
+            .db()
+            .set_agent_send_allowed(&device_id, allowed)
+            .map_err(|e| FfiError::Core { msg: e.to_string() })
+    }
+
+    pub fn revoke_device(&self, device_id: String) -> Result<(), FfiError> {
+        self.rt
+            .block_on(self.node.revoke_device(&device_id))
+            .map_err(|e| FfiError::Core { msg: e.to_string() })
+    }
+
+    pub fn send_text(
+        &self,
+        peer_device_id: String,
+        text: String,
+        as_clipboard: bool,
+        source: String,
+    ) -> Result<bool, FfiError> {
+        let ack = self
+            .rt
+            .block_on(
+                self.node
+                    .send_text(&peer_device_id, text, as_clipboard, parse_source(&source)),
+            )
+            .map_err(|e| FfiError::Core { msg: e.to_string() })?;
+        Ok(ack.accepted)
+    }
+
+    pub fn send_local_file(
+        &self,
+        peer_device_id: String,
+        local_path: String,
+        rel_path: String,
+        destination: String,
+    ) -> Result<FfiSendResult, FfiError> {
+        let item = SendItem::from_path(1, PathBuf::from(local_path), rel_path)
+            .map_err(|e| FfiError::Core { msg: e.to_string() })?;
+        let bid = uuid::Uuid::new_v4().to_string();
+        let res = self.rt.block_on(self.node.send_batch(
+            &peer_device_id,
+            bid.clone(),
+            vec![item],
+            parse_destination(&destination),
+            TransferSource::User,
+            None,
+            None,
+        ));
+        summarize_batch(bid, res)
+    }
+
+    /// Streams a `content://` URI via detached OS file descriptor (zero-copy native path on Android).
+    pub fn send_fd_stream(
+        &self,
+        peer_device_id: String,
+        fd: i32,
+        rel_path: String,
+        total_size: Option<u64>,
+        destination: String,
+    ) -> Result<FfiSendResult, FfiError> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::FromRawFd;
+            let file = unsafe { std::fs::File::from_raw_fd(fd) };
+            let item = SendItem {
+                file_id: 1,
+                rel_path,
+                total_size,
+                mime: None,
+                dedup_hash: None,
+                source: SendSource::OpenFile {
+                    file: Arc::new(Mutex::new(file)),
+                },
+            };
+            let bid = uuid::Uuid::new_v4().to_string();
+            let res = self.rt.block_on(self.node.send_batch(
+                &peer_device_id,
+                bid.clone(),
+                vec![item],
+                parse_destination(&destination),
+                TransferSource::User,
+                None,
+                None,
+            ));
+            summarize_batch(bid, res)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (peer_device_id, fd, rel_path, total_size, destination);
+            Err(FfiError::Unsupported {
+                msg: "raw fd streaming requires Unix/Android".into(),
+            })
+        }
+    }
+
+    /// Streams an unknown-length `content://` virtual/pipe URI via Kotlin callback reader.
+    pub fn send_byte_stream(
+        &self,
+        peer_device_id: String,
+        rel_path: String,
+        total_size: Option<u64>,
+        reader: Box<dyn ByteStreamReader>,
+        destination: String,
+    ) -> Result<FfiSendResult, FfiError> {
+        let async_reader = Box::new(CallbackAsyncReader::new(reader));
+        let item = SendItem {
+            file_id: 1,
+            rel_path,
+            total_size,
+            mime: None,
+            dedup_hash: None,
+            source: SendSource::UnknownStream {
+                reader: Arc::new(tokio::sync::Mutex::new(async_reader)),
+            },
+        };
+        let bid = uuid::Uuid::new_v4().to_string();
+        let res = self.rt.block_on(self.node.send_batch(
+            &peer_device_id,
+            bid.clone(),
+            vec![item],
+            parse_destination(&destination),
+            TransferSource::User,
+            None,
+            None,
+        ));
+        summarize_batch(bid, res)
+    }
+
+    pub fn volume_space_summary(&self) -> Result<FfiSpaceSummary, FfiError> {
+        let st = self.node.storage();
+        let info = st
+            .query_space()
+            .map_err(|e| FfiError::Core { msg: e.to_string() })?;
+        let orphans = st.reclaimable_orphan_bytes().unwrap_or(0);
+        Ok(FfiSpaceSummary {
+            total_bytes: info.total_bytes,
+            available_bytes: info.available_bytes,
+            watermark_bytes: info.watermark_bytes(),
+            reclaimable_orphan_bytes: orphans,
+        })
+    }
+
+    pub fn cleanup_orphans(&self) -> Result<u64, FfiError> {
+        let rep = self
+            .node
+            .storage()
+            .cleanup_orphans(0)
+            .map_err(|e| FfiError::Core { msg: e.to_string() })?;
+        Ok(rep.freed_bytes)
+    }
+
+    pub fn list_history(&self, limit: u32) -> Result<Vec<FfiTransferSummary>, FfiError> {
+        let hist = self
+            .node
+            .db()
+            .list_history(limit as usize)
+            .map_err(|e| FfiError::Core { msg: e.to_string() })?;
+        Ok(hist
+            .into_iter()
+            .map(|h| FfiTransferSummary {
+                id: h.id,
+                peer_device_id: h.peer_device_id,
+                direction: h.direction,
+                rel_path: h.rel_path,
+                final_path: h.final_path,
+                size_bytes: h.size_bytes,
+                status: h.status,
+                source: source_to_str(h.source),
+                destination: dest_to_str(h.destination),
+                created_at_unix: h.created_at_unix,
+            })
+            .collect())
+    }
+
+    pub fn clear_history(&self) -> Result<(), FfiError> {
+        self.node
+            .db()
+            .clear_history()
+            .map(|_| ())
+            .map_err(|e| FfiError::Core { msg: e.to_string() })
+    }
+
+    pub fn start_local_mcp(&self, preferred_port: u16, whitelist_dirs: Vec<String>) -> Result<FfiMcpInfo, FfiError> {
+        let mut h_guard = self.mcp_handle.lock().unwrap();
+        if let Some(existing) = h_guard.as_ref() {
+            return Ok(FfiMcpInfo {
+                url: existing.url(),
+                token: existing.token.clone(),
+                config_path: existing.config_path.display().to_string(),
+            });
+        }
+        let policy = GuardPolicy {
+            whitelist: whitelist_dirs.into_iter().map(PathBuf::from).collect(),
+            portallan_config_root: Some(self.config_dir.clone()),
+            confirm_callback: Arc::new(portallan_mcp::guard::DenyAllConfirm),
+        };
+        let state = McpState::new(self.node.clone(), policy);
+        let cfg_path = self.config_dir.join("mcp.json");
+        let handle = self
+            .rt
+            .block_on(McpServer::start(state.clone(), cfg_path, Some(preferred_port)))
+            .map_err(|e| FfiError::Core { msg: e.to_string() })?;
+        let info = FfiMcpInfo {
+            url: handle.url(),
+            token: handle.token.clone(),
+            config_path: handle.config_path.display().to_string(),
+        };
+        *self.mcp_state.lock().unwrap() = Some(state);
+        *h_guard = Some(handle);
+        Ok(info)
+    }
+
+    pub fn stop_local_mcp(&self) {
+        if let Some(h) = self.mcp_handle.lock().unwrap().take() {
+            h.shutdown();
+        }
+        *self.mcp_state.lock().unwrap() = None;
+    }
+
+    pub fn drain_events(&self) -> Vec<FfiEvent> {
+        let mut q = self.event_queue.lock().unwrap();
+        std::mem::take(&mut *q)
+    }
+}
+
+fn record_to_ffi(d: portallan_core::storage::db::PairedDeviceRecord, online: bool) -> FfiDeviceInfo {
+    let fp = portallan_crypto::identity::from_hex(&d.device_id)
+        .and_then(|b| b.try_into().ok())
+        .map(|arr| short_fingerprint_for_id(&arr))
+        .unwrap_or_else(|| d.device_id.chars().take(8).collect());
+    FfiDeviceInfo {
+        device_id: d.device_id,
+        alias: d.alias,
+        device_kind: kind_to_str(d.device_kind),
+        short_fingerprint: fp,
+        online,
+        last_addr: d.last_addr,
+        last_seen_unix: d.last_seen_unix,
+        receive_policy: policy_to_str(d.receive_policy),
+        agent_send_allowed: d.agent_send_allowed,
+    }
+}

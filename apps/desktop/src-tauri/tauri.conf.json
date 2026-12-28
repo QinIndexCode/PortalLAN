@@ -1,0 +1,52 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "PortalLAN",
+  "version": "0.1.0",
+  "identifier": "dev.portallan.desktop",
+  "build": {
+    "beforeDevCommand": "pnpm dev",
+    "beforeBuildCommand": "pnpm build",
+    "devUrl": "http://localhost:1420",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "PortalLAN",
+        "width": 420,
+        "height": 600,
+        "minWidth": 380,
+        "minHeight": 480,
+        "resizable": false,
+        "visible": true,
+        "decorations": false,
+        "shadow": false,
+        "alwaysOnTop": false,
+        "center": false
+      },
+      {
+        "label": "toast",
+        "title": "PortalLAN",
+        "url": "index.html#toast",
+        "width": 356,
+        "height": 260,
+        "resizable": false,
+        "visible": false,
+        "decorations": false,
+        "shadow": false,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "center": false
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; script-src 'self'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "icon": ["icons/32x32.png", "icons/icon.ico"]
+  }
+}

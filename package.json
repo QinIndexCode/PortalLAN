@@ -1,0 +1,8 @@
+{
+  "name": "portallan-workspace",
+  "private": true,
+  "scripts": {
+    "dev:desktop": "pnpm --filter @portallan/desktop dev",
+    "build:desktop": "pnpm --filter @portallan/desktop build"
+  }
+}

@@ -1,0 +1,2 @@
+-keep class dev.portallan.ffi.** { *; }
+-keep class com.sun.jna.** { *; }

@@ -1,0 +1,52 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/portallan-proto",
+    "crates/portallan-crypto",
+    "crates/portallan-core",
+    "crates/portallan-mcp",
+    "crates/portallan-mcp-bridge",
+    "crates/portallan-ffi",
+]
+exclude = ["apps/desktop/src-tauri"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+async-trait = "0.1"
+base64 = "0.22"
+blake3 = "1.5"
+chacha20poly1305 = "0.10"
+ciborium = "0.2"
+rand = "0.8"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+snow = "0.9"
+socket2 = { version = "0.5", features = ["all"] }
+tempfile = "3.13"
+thiserror = "2.0"
+tokio = { version = "1.41", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "fs", "signal"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1.11", features = ["v4", "serde"] }
+zeroize = { version = "1.8", features = ["derive"] }
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Memory",
+    "Win32_UI_Shell",
+] }
+
+portallan-proto = { path = "crates/portallan-proto" }
+portallan-crypto = { path = "crates/portallan-crypto" }
+portallan-core = { path = "crates/portallan-core" }
+portallan-mcp = { path = "crates/portallan-mcp" }

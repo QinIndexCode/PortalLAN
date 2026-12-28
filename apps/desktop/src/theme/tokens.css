@@ -1,0 +1,93 @@
+@import "tailwindcss";
+
+:root {
+  --bg-canvas: #F4F3EF;
+  --bg-surface: #FCFBF9;
+  --bg-tint: #ECEAE4;
+  --bg-progress: rgba(26, 26, 29, 0.055);
+  --border: #E3E0D8;
+  --border-strong: #CFCBC0;
+  --ink-primary: #161618;
+  --ink-secondary: #5C5A55;
+  --ink-tertiary: #8C8982;
+  --accent: #1A1A1D;
+  --accent-soft: rgba(26, 26, 29, 0.06);
+  --accent-ink: #FCFBF9;
+  --led-online: #2E855A;
+  --led-online-soft: rgba(46, 133, 90, 0.11);
+  --led-mcp: #B8741E;
+  --led-mcp-soft: rgba(184, 116, 30, 0.11);
+  --led-offline: #A8A49B;
+  --led-error: #B83B3B;
+  --led-error-soft: rgba(184, 59, 59, 0.10);
+  --font-sans: "Segoe UI Variable Text", "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
+}
+
+:root[data-theme="dark"] {
+  --bg-canvas: #0E0E10;
+  --bg-surface: #151518;
+  --bg-tint: #1E1E22;
+  --bg-progress: rgba(236, 235, 230, 0.065);
+  --border: #252529;
+  --border-strong: #35353B;
+  --ink-primary: #ECEBE6;
+  --ink-secondary: #9A9891;
+  --ink-tertiary: #686661;
+  --accent: #ECEBE6;
+  --accent-soft: rgba(236, 235, 230, 0.08);
+  --accent-ink: #111113;
+  --led-online: #48A878;
+  --led-online-soft: rgba(72, 168, 120, 0.14);
+  --led-mcp: #D4943A;
+  --led-mcp-soft: rgba(212, 148, 58, 0.14);
+  --led-offline: #525257;
+  --led-error: #D46060;
+  --led-error-soft: rgba(212, 96, 96, 0.14);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  background: var(--bg-canvas);
+  color: var(--ink-primary);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+  overflow: hidden;
+  user-select: none;
+}
+
+.mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.led {
+  width: 6px;
+  height: 6px;
+  border-radius: 9999px;
+  flex-shrink: 0;
+}
+
+.scroll-area {
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+.scroll-area::-webkit-scrollbar {
+  width: 4px;
+}
+.scroll-area::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 999px;
+}
