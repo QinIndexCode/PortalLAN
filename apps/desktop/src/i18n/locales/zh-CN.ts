@@ -75,6 +75,8 @@ export const zhCN: TranslationDict = {
   "toast.revealBtn": "在文件夹中显示",
   "toast.badgeCancel": "取消",
   "toast.badgeFailed": "失败",
+  "toast.summaryMulti": "{first} 等 {total} 项",
+  "toast.summaryFolder": "{name} (文件夹)",
 
   "settings.title": "设置",
   "settings.sectionStorage": "存储与安全水位线",

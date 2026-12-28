@@ -131,6 +131,22 @@ export function ToastApp() {
             : t("toast.done");
 
   const firstAgentDev = devices.find((d) => d.agent_send_allowed);
+  const summaryDisplay = (() => {
+    if (state.pending_paths.length > 1) {
+      const first = state.pending_paths[0].split(/[\\/]/).pop() || state.pending_paths[0];
+      return t("toast.summaryMulti", {
+        first,
+        count: state.pending_paths.length - 1,
+        total: state.pending_paths.length,
+      });
+    }
+    if (state.summary_label.endsWith(" (文件夹)")) {
+      return t("toast.summaryFolder", {
+        name: state.summary_label.slice(0, -" (文件夹)".length),
+      });
+    }
+    return state.summary_label;
+  })();
 
   return (
     <div className="h-full w-full overflow-hidden border border-[var(--border-strong)] bg-[var(--bg-surface)]">
@@ -169,7 +185,7 @@ export function ToastApp() {
           {state.mode === "pick" ? (
             <>
               <div className="truncate rounded-[8px] border border-[var(--border)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-[11.5px] text-[var(--ink-secondary)]">
-                {state.summary_label}
+                {summaryDisplay}
               </div>
 
               {state.error && (

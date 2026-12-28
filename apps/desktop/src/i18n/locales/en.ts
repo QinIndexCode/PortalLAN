@@ -73,6 +73,8 @@ export const en = {
   "toast.revealBtn": "Show in folder",
   "toast.badgeCancel": "Cancelled",
   "toast.badgeFailed": "Failed",
+  "toast.summaryMulti": "{first} +{count} more ({total})",
+  "toast.summaryFolder": "{name} (folder)",
 
   "settings.title": "Settings",
   "settings.sectionStorage": "Storage & Safety Watermark",

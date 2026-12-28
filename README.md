@@ -49,11 +49,11 @@
 
 | Desktop (Light) | Desktop (Dark) | Settings (Folder Picker & Context Menu) | Explorer Quick-Send Popup |
 | :---: | :---: | :---: | :---: |
-| <img src="docs/preview/desktop_v2_light.png" width="220" alt="Desktop Light" /> | <img src="docs/preview/desktop_v2_dark.png" width="220" alt="Desktop Dark" /> | <img src="docs/preview/desktop_settings_v3.png" width="220" alt="Desktop Settings" /> | <img src="docs/preview/desktop_toast_pick.png" width="220" alt="Quick Send Toast" /> |
+| <img src="docs/preview/en/desktop_light.png" width="220" alt="Desktop Light" /> | <img src="docs/preview/en/desktop_dark.png" width="220" alt="Desktop Dark" /> | <img src="docs/preview/en/desktop_settings.png" width="220" alt="Desktop Settings" /> | <img src="docs/preview/en/desktop_toast_pick.png" width="220" alt="Quick Send Toast" /> |
 
 | Android (Light) | Android (Dark) | Android (QR Pairing) | Android (`ACTION_VIEW` Sheet) |
 | :---: | :---: | :---: | :---: |
-| <img src="docs/preview/android_v2_light.png" width="190" alt="Android Light" /> | <img src="docs/preview/android_v2_dark.png" width="190" alt="Android Dark" /> | <img src="docs/preview/android_v2_qr.png" width="190" alt="Android QR" /> | <img src="docs/preview/android_view_sheet.png" width="190" alt="Android Open-with Sheet" /> |
+| <img src="docs/preview/en/android_light.png" width="190" alt="Android Light" /> | <img src="docs/preview/en/android_dark.png" width="190" alt="Android Dark" /> | <img src="docs/preview/en/android_qr.png" width="190" alt="Android QR" /> | <img src="docs/preview/en/android_view_sheet.png" width="190" alt="Android Open-with Sheet" /> |
 
 ## Architecture
 

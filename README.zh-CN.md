@@ -49,11 +49,11 @@
 
 | 桌面端（浅色） | 桌面端（深色） | 设置页（文件夹选择与右键菜单） | 右下角快速发送弹窗 |
 | :---: | :---: | :---: | :---: |
-| <img src="docs/preview/desktop_v2_light.png" width="220" alt="Desktop Light" /> | <img src="docs/preview/desktop_v2_dark.png" width="220" alt="Desktop Dark" /> | <img src="docs/preview/desktop_settings_v3.png" width="220" alt="Desktop Settings" /> | <img src="docs/preview/desktop_toast_pick.png" width="220" alt="Quick Send Toast" /> |
+| <img src="docs/preview/zh-CN/desktop_light.png" width="220" alt="Desktop Light" /> | <img src="docs/preview/zh-CN/desktop_dark.png" width="220" alt="Desktop Dark" /> | <img src="docs/preview/zh-CN/desktop_settings.png" width="220" alt="Desktop Settings" /> | <img src="docs/preview/zh-CN/desktop_toast_pick.png" width="220" alt="Quick Send Toast" /> |
 
 | Android（浅色） | Android（深色） | Android（扫码配对） | Android（`ACTION_VIEW` 浮层） |
 | :---: | :---: | :---: | :---: |
-| <img src="docs/preview/android_v2_light.png" width="190" alt="Android Light" /> | <img src="docs/preview/android_v2_dark.png" width="190" alt="Android Dark" /> | <img src="docs/preview/android_v2_qr.png" width="190" alt="Android QR" /> | <img src="docs/preview/android_view_sheet.png" width="190" alt="Android Open-with Sheet" /> |
+| <img src="docs/preview/zh-CN/android_light.png" width="190" alt="Android Light" /> | <img src="docs/preview/zh-CN/android_dark.png" width="190" alt="Android Dark" /> | <img src="docs/preview/zh-CN/android_qr.png" width="190" alt="Android QR" /> | <img src="docs/preview/zh-CN/android_view_sheet.png" width="190" alt="Android Open-with Sheet" /> |
 
 ## 架构概览
 
