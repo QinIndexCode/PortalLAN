@@ -362,6 +362,65 @@ fn resolve_latest_via_api(ua: &str) -> Result<(String, String, String, Option<St
     Ok((tag, safe_tag, apk_url, expected_sha))
 }
 
+fn is_managed_apk_cache_entry(name: &str) -> bool {
+    name.starts_with("PortalLAN-") && (name.ends_with(".apk") || name.ends_with(".apk.part"))
+}
+
+/// Removes stale cached `PortalLAN-*.apk` versions and `*.apk.part` files inside `apk_dir`,
+/// keeping `keep_file` (when specified). Returns `(removed_count, freed_bytes)`.
+pub fn prune_old_cached_apks(apk_dir: &Path, keep_file: Option<&Path>) -> (usize, u64) {
+    let Ok(entries) = std::fs::read_dir(apk_dir) else {
+        return (0, 0);
+    };
+    let mut removed = 0usize;
+    let mut freed = 0u64;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if keep_file.is_some_and(|k| k == path.as_path()) {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !is_managed_apk_cache_entry(name) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+            freed = freed.saturating_add(meta.len());
+        }
+    }
+    (removed, freed)
+}
+
+pub fn reclaimable_apk_cache_bytes(cache_dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(cache_dir.join("apk")) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            let name = p.file_name()?.to_str()?;
+            if !is_managed_apk_cache_entry(name) {
+                return None;
+            }
+            let meta = e.metadata().ok()?;
+            meta.is_file().then_some(meta.len())
+        })
+        .sum()
+}
+
+pub fn clear_apk_cache(cache_dir: &Path) -> (usize, u64) {
+    prune_old_cached_apks(&cache_dir.join("apk"), None)
+}
+
 /// Downloads the latest official Android APK from GitHub Releases (using system HTTPS/proxy),
 /// preferring the rate-limit-free `github.com/.../releases/latest` redirect + `SHA256SUMS.txt`
 /// and falling back to the REST API if needed. Strictly allowlists GitHub hosts and verifies SHA-256.
@@ -386,6 +445,7 @@ pub fn fetch_latest_official_apk(cache_dir: &Path, current_app_ver: &str) -> Res
     if final_path.exists() {
         if let Ok((sz, actual)) = compute_sha256_and_verify_apk(&final_path) {
             if expected_sha.as_deref().is_none_or(|exp| exp == actual) {
+                let _ = prune_old_cached_apks(&apk_dir, Some(&final_path));
                 return Ok(CachedApkInfo {
                     path: final_path.display().to_string(),
                     version: tag,
@@ -452,6 +512,7 @@ pub fn fetch_latest_official_apk(cache_dir: &Path, current_app_ver: &str) -> Res
     let _ = std::fs::remove_file(&final_path);
     std::fs::rename(&part_path, &final_path)
         .map_err(|e| format!("Failed finalizing cached APK: {e}"))?;
+    let _ = prune_old_cached_apks(&apk_dir, Some(&final_path));
 
     Ok(CachedApkInfo {
         path: final_path.display().to_string(),
@@ -1017,5 +1078,36 @@ mod tests {
         assert_eq!(extract_tag_from_redirect_headers(bad), None);
         let bad2 = "HTTP/1.1 302 Found\r\nLocation: https://github.com/QinIndexCode/PortalLAN/releases/tag/../../x\r\n";
         assert_eq!(extract_tag_from_redirect_headers(bad2), None);
+    }
+
+    #[test]
+    fn prune_old_cached_apks_keeps_only_current_and_clears_parts() {
+        let dir = std::env::temp_dir().join(format!("portallan_apk_prune_{}", uuid::Uuid::new_v4()));
+        let apk_dir = dir.join("apk");
+        std::fs::create_dir_all(&apk_dir).unwrap();
+        let old_apk = apk_dir.join("PortalLAN-v1.1.1.apk");
+        let cur_apk = apk_dir.join("PortalLAN-v1.1.2.apk");
+        let part = apk_dir.join("PortalLAN-v1.1.2.apk.part");
+        let other = apk_dir.join("unrelated.txt");
+        std::fs::write(&old_apk, vec![1u8; 100]).unwrap();
+        std::fs::write(&cur_apk, vec![2u8; 250]).unwrap();
+        std::fs::write(&part, vec![3u8; 50]).unwrap();
+        std::fs::write(&other, b"keep").unwrap();
+
+        let (removed, freed) = prune_old_cached_apks(&apk_dir, Some(&cur_apk));
+        assert_eq!(removed, 2);
+        assert_eq!(freed, 150);
+        assert!(!old_apk.exists());
+        assert!(!part.exists());
+        assert!(cur_apk.exists());
+        assert!(other.exists());
+        assert_eq!(reclaimable_apk_cache_bytes(&dir), 250);
+
+        let (removed2, freed2) = clear_apk_cache(&dir);
+        assert_eq!(removed2, 1);
+        assert_eq!(freed2, 250);
+        assert!(!cur_apk.exists());
+        assert!(other.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

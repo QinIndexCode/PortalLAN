@@ -1099,6 +1099,8 @@ async fn get_status(state: State<'_, AppState>) -> Result<LocalNodeStatus, Strin
     let storage = state.node.storage();
     let recv_root = storage.root_path().to_path_buf();
     let inbox_path = storage.agent_inbox_path().display().to_string();
+    let temp_srv_active = state.temp_apk_server.lock().await.is_some();
+    let cache_dir = state.config_root.join("cache");
     let (free, total, watermark, orphans, alt, candidate_ips, auto_start_enabled, context_menu_enabled) =
         tokio::task::spawn_blocking(move || {
             let space = storage.query_space().ok();
@@ -1106,7 +1108,10 @@ async fn get_status(state: State<'_, AppState>) -> Result<LocalNodeStatus, Strin
                 Some(ref info) => (info.available_bytes, info.total_bytes, info.watermark_bytes()),
                 None => (0, 0, 0),
             };
-            let orphans = storage.reclaimable_orphan_bytes().unwrap_or(0);
+            let mut orphans = storage.reclaimable_orphan_bytes().unwrap_or(0);
+            if !temp_srv_active {
+                orphans = orphans.saturating_add(apk_share::reclaimable_apk_cache_bytes(&cache_dir));
+            }
             let alt = default_receive_root()
                 .ok()
                 .and_then(|def| recommend_alternate_drive(&def));
@@ -1642,13 +1647,25 @@ async fn set_whitelist(
 #[tauri::command]
 async fn cleanup_orphans(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
     let storage = state.node.storage();
-    let rep = tokio::task::spawn_blocking(move || storage.cleanup_orphans(0))
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?;
+    let temp_srv_active = state.temp_apk_server.lock().await.is_some();
+    let cache_dir = state.config_root.join("cache");
+    let (removed, freed) = tokio::task::spawn_blocking(move || {
+        let rep = storage.cleanup_orphans(0)?;
+        let mut removed = rep.removed_files;
+        let mut freed = rep.freed_bytes;
+        if !temp_srv_active {
+            let (apk_removed, apk_freed) = apk_share::clear_apk_cache(&cache_dir);
+            removed = removed.saturating_add(apk_removed);
+            freed = freed.saturating_add(apk_freed);
+        }
+        Ok::<_, portallan_core::storage::StorageError>((removed, freed))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
     Ok(serde_json::json!({
-        "removed_files": rep.removed_files,
-        "freed_bytes": rep.freed_bytes
+        "removed_files": removed,
+        "freed_bytes": freed
     }))
 }
 
