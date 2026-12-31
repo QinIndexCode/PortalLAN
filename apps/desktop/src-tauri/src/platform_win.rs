@@ -21,6 +21,68 @@ impl Drop for DialogGuard {
     }
 }
 
+/// Applies native Windows 11 rounded corners (`DWMWCP_ROUND`) and theme-matched
+/// `1px` DWM frame border color. Returns `true` when native rounding is active
+/// so the frontend can drop its square CSS outer border (preventing corner clipping).
+#[cfg(windows)]
+pub fn apply_dwm_frame(hwnd: isize, is_dark: bool, small_radius: bool) -> bool {
+    use core::ffi::c_void;
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: *mut c_void,
+            dw_attribute: u32,
+            pv_attribute: *const c_void,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+
+    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWA_BORDER_COLOR: u32 = 34;
+    const DWMWCP_ROUND: u32 = 2;
+    const DWMWCP_ROUNDSMALL: u32 = 3;
+
+    if hwnd == 0 {
+        return false;
+    }
+    let h = hwnd as *mut c_void;
+    unsafe {
+        let dark_val: i32 = if is_dark { 1 } else { 0 };
+        let _ = DwmSetWindowAttribute(
+            h,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark_val as *const i32 as *const c_void,
+            std::mem::size_of::<i32>() as u32,
+        );
+        let pref: u32 = if small_radius {
+            DWMWCP_ROUNDSMALL
+        } else {
+            DWMWCP_ROUND
+        };
+        let hr = DwmSetWindowAttribute(
+            h,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &pref as *const u32 as *const c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
+        // COLORREF is 0x00BBGGRR: dark #35353B, light #CFCBC0
+        let border: u32 = if is_dark { 0x003B_3535 } else { 0x00C0_CBCF };
+        let _ = DwmSetWindowAttribute(
+            h,
+            DWMWA_BORDER_COLOR,
+            &border as *const u32 as *const c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
+        hr == 0
+    }
+}
+
+#[cfg(not(windows))]
+pub fn apply_dwm_frame(_hwnd: isize, _is_dark: bool, _small_radius: bool) -> bool {
+    false
+}
+
 pub fn normalize_locale(raw: &str) -> &'static str {
     crate::i18n::DesktopLocale::from_raw(raw).code()
 }

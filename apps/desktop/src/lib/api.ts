@@ -92,6 +92,9 @@ export const api = {
     invoke<TempShareInfo | null>("pick_and_share_local_apk"),
   stopTempApkServer: () => invoke<void>("stop_temp_apk_server"),
 
+  applyWindowTheme: (theme: "light" | "dark") =>
+    invoke<boolean>("apply_window_theme", { theme }),
+
   hideWindow: () => invoke<void>("hide_window"),
   quitApp: () => invoke<void>("quit_app"),
 };

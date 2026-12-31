@@ -66,6 +66,15 @@ export function ToastApp() {
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
+    api.applyWindowTheme(theme)
+      .then((rounded) => {
+        if (rounded) {
+          document.documentElement.setAttribute("data-native-round", "true");
+        } else {
+          document.documentElement.removeAttribute("data-native-round");
+        }
+      })
+      .catch(() => {});
   }, [theme]);
 
   useEffect(() => {
@@ -263,7 +272,7 @@ export function ToastApp() {
 
   return (
     <div
-      className="h-full w-full overflow-hidden border border-[var(--border-strong)] bg-[var(--bg-surface)]"
+      className="pl-win-shell h-full w-full overflow-hidden bg-[var(--bg-surface)]"
       onMouseEnter={() => setHovered(true)}
       onMouseLeave={() => setHovered(false)}
       onFocus={() => setFocused(true)}

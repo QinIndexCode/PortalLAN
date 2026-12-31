@@ -68,6 +68,13 @@ body,
   user-select: none;
 }
 
+.pl-win-shell {
+  border: 1px solid var(--border-strong);
+}
+:root[data-native-round="true"] .pl-win-shell {
+  border: none;
+}
+
 .mono {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;

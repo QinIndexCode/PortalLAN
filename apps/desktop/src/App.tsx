@@ -69,6 +69,15 @@ export default function App() {
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
+    api.applyWindowTheme(theme)
+      .then((rounded) => {
+        if (rounded) {
+          document.documentElement.setAttribute("data-native-round", "true");
+        } else {
+          document.documentElement.removeAttribute("data-native-round");
+        }
+      })
+      .catch(() => {});
   }, [theme]);
 
   useEffect(() => {
@@ -543,7 +552,7 @@ export default function App() {
 
   if (showSettings && status) {
     return (
-      <div className="h-full border border-[var(--border-strong)] bg-[var(--bg-canvas)]">
+      <div className="pl-win-shell h-full bg-[var(--bg-canvas)]">
         <SettingsDrawer
           status={status}
           audits={audits}
@@ -561,7 +570,7 @@ export default function App() {
   }
 
   return (
-    <div className="pl-view-enter flex h-full flex-col border border-[var(--border-strong)] bg-[var(--bg-canvas)]">
+    <div className="pl-win-shell pl-view-enter flex h-full flex-col bg-[var(--bg-canvas)]">
       <header
         data-tauri-drag-region
         className="flex items-center justify-between border-b border-[var(--border)] bg-[var(--bg-surface)] px-4 py-3"

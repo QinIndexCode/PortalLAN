@@ -1971,6 +1971,26 @@ async fn get_bridge_config_snippet(state: State<'_, AppState>) -> Result<String,
 }
 
 #[tauri::command]
+async fn apply_window_theme(app: AppHandle, window: tauri::WebviewWindow, theme: String) -> Result<bool, String> {
+    let is_dark = theme == "dark";
+    let mut rounded = false;
+    if let Ok(hwnd) = window.hwnd() {
+        rounded = platform_win::apply_dwm_frame(hwnd.0 as isize, is_dark, false);
+    }
+    for label in ["main", "toast"] {
+        if let Some(w) = app.get_webview_window(label) {
+            if let Ok(hwnd) = w.hwnd() {
+                let r = platform_win::apply_dwm_frame(hwnd.0 as isize, is_dark, false);
+                if label == window.label() {
+                    rounded = r;
+                }
+            }
+        }
+    }
+    Ok(rounded)
+}
+
+#[tauri::command]
 async fn hide_window(app: AppHandle) -> Result<(), String> {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.hide();
@@ -2155,6 +2175,14 @@ fn main() {
         .manage(app_state)
         .setup(move |app| {
             let handle = app.handle().clone();
+            // Apply native Windows 11 rounded corners immediately on both windows.
+            for label in ["main", "toast"] {
+                if let Some(w) = app.get_webview_window(label) {
+                    if let Ok(hwnd) = w.hwnd() {
+                        let _ = platform_win::apply_dwm_frame(hwnd.0 as isize, false, false);
+                    }
+                }
+            }
             if hidden_start {
                 if let Some(win) = app.get_webview_window("main") {
                     let _ = win.hide();
@@ -2542,6 +2570,7 @@ fn main() {
             download_and_share_latest_apk,
             pick_and_share_local_apk,
             stop_temp_apk_server,
+            apply_window_theme,
             hide_window,
             quit_app,
         ])
