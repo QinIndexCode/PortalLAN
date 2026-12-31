@@ -2,6 +2,12 @@
 
 All notable changes to PortalLAN are documented in this file.
 
+## [1.1.1] - 2026-12-31
+
+### Fixed
+- **Windows 11 taskbar icon**: regenerated full-bleed multi-DPI `icon.ico` (`16/20/24/32/36/40/48/64/128/256`), `32x32.png`, and `docs/assets/icon.png` with subtle matte rim and enlarged dual-portal mark to match neighboring taskbar icons.
+- **Windows 11 rounded corners**: enabled native DWM `DWMWCP_ROUND` corners and theme-synced `1px` `DWMWA_BORDER_COLOR` on both main and toast windows, hiding the square CSS outer border when native rounding is active.
+
 ## [1.1.0] - 2026-12-31
 
 ### Added

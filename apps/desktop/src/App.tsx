@@ -494,7 +494,7 @@ export default function App() {
       {showUpdateModal && availableUpdate && (
         <UpdateModal
           update={availableUpdate}
-          currentVersion={status?.app_version ?? "1.1.0"}
+          currentVersion={status?.app_version ?? "1.1.1"}
           onUpdateNow={() => {
             api.openReleaseUrl(availableUpdate.html_url).catch((e) =>
               showNotice(t("app.noticeActionFailed", { err: String(e) }), true)
