@@ -869,7 +869,7 @@ dependencies = [
 
 [[package]]
 name = "portallan-core"
-version = "1.1.1"
+version = "1.1.2"
 dependencies = [
  "async-trait",
  "base64",
@@ -893,7 +893,7 @@ dependencies = [
 
 [[package]]
 name = "portallan-crypto"
-version = "1.1.1"
+version = "1.1.2"
 dependencies = [
  "blake3",
  "chacha20poly1305",
@@ -907,7 +907,7 @@ dependencies = [
 
 [[package]]
 name = "portallan-ffi"
-version = "1.1.1"
+version = "1.1.2"
 dependencies = [
  "async-trait",
  "portallan-core",
@@ -925,7 +925,7 @@ dependencies = [
 
 [[package]]
 name = "portallan-mcp"
-version = "1.1.1"
+version = "1.1.2"
 dependencies = [
  "async-trait",
  "base64",
@@ -946,7 +946,7 @@ dependencies = [
 
 [[package]]
 name = "portallan-mcp-bridge"
-version = "1.1.1"
+version = "1.1.2"
 dependencies = [
  "portallan-core",
  "portallan-mcp",
@@ -956,7 +956,7 @@ dependencies = [
 
 [[package]]
 name = "portallan-proto"
-version = "1.1.1"
+version = "1.1.2"
 dependencies = [
  "ciborium",
  "serde",

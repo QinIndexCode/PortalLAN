@@ -11,6 +11,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, Semaphore};
 
 const GITHUB_LATEST_API: &str = "https://api.github.com/repos/QinIndexCode/PortalLAN/releases/latest";
+const GITHUB_LATEST_WEB: &str = "https://github.com/QinIndexCode/PortalLAN/releases/latest";
+const GITHUB_TAG_PREFIX: &str = "https://github.com/QinIndexCode/PortalLAN/releases/tag/";
 const ALLOWED_GITHUB_HOSTS: &[&str] = &[
     "api.github.com",
     "github.com",
@@ -153,13 +155,119 @@ fn extract_api_digest_sha256(asset: &serde_json::Value) -> Option<String> {
     }
 }
 
-/// Downloads the latest official Android APK from GitHub Releases (using system HTTPS/proxy),
-/// strictly allowlisting GitHub domains and verifying SHA-256 against `asset.digest` or `SHA256SUMS.txt`.
-pub fn fetch_latest_official_apk(cache_dir: &Path, current_app_ver: &str) -> Result<CachedApkInfo, String> {
+pub fn extract_tag_from_redirect_headers(headers: &str) -> Option<String> {
+    for line in headers.lines() {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        if k.trim().eq_ignore_ascii_case("location") {
+            let loc = v.trim();
+            let raw_tag = loc.strip_prefix(GITHUB_TAG_PREFIX)?;
+            let tag = raw_tag.split(['/', '?', '#']).next()?.trim();
+            if !tag.is_empty()
+                && tag.len() <= 32
+                && !tag.contains("..")
+                && !tag.starts_with('.')
+                && tag
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+            {
+                return Some(tag.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn sanitize_tag(tag: &str) -> Result<String, String> {
+    let safe_tag: String = tag
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .collect();
+    if safe_tag.is_empty() || safe_tag.len() > 32 {
+        return Err("Invalid release tag characters.".into());
+    }
+    Ok(safe_tag)
+}
+
+fn fetch_sums_sha256(sums_url: &str, apk_name: &str, ua: &str) -> Option<String> {
+    if !is_allowed_https_url(sums_url) {
+        return None;
+    }
+    let sums_out = hidden_curl_cmd()
+        .args([
+            "-sSL",
+            "--proto",
+            "=https",
+            "--tlsv1.2",
+            "--max-time",
+            "15",
+            "--max-redirs",
+            "5",
+            "-w",
+            "\n%{url_effective}\n%{http_code}",
+            "-H",
+            &format!("User-Agent: {ua}"),
+            sums_url,
+        ])
+        .output()
+        .ok()?;
+    if !sums_out.status.success() {
+        return None;
+    }
+    let txt = String::from_utf8(sums_out.stdout).ok()?;
+    let mut lines = txt.rsplitn(3, '\n');
+    let code = lines.next().unwrap_or("").trim();
+    let eff = lines.next().unwrap_or("").trim();
+    let body = lines.next().unwrap_or("");
+    if code != "200" || !is_allowed_https_url(eff) {
+        return None;
+    }
+    parse_sha256sums(body, apk_name)
+}
+
+fn resolve_latest_via_web(ua: &str) -> Result<(String, String, String, Option<String>), String> {
+    let out = hidden_curl_cmd()
+        .args([
+            "-sSI",
+            "--proto",
+            "=https",
+            "--tlsv1.2",
+            "--max-time",
+            "15",
+            "--max-redirs",
+            "0",
+            "-H",
+            &format!("User-Agent: {ua}"),
+            GITHUB_LATEST_WEB,
+        ])
+        .output()
+        .map_err(|e| format!("Failed invoking curl.exe: {e}"))?;
+    if !out.status.success() {
+        return Err("Failed reaching GitHub Releases. Check PC network or pick a local APK.".into());
+    }
+    let headers = String::from_utf8_lossy(&out.stdout);
+    let tag = extract_tag_from_redirect_headers(&headers)
+        .ok_or_else(|| "Unable to determine latest release tag from GitHub redirect.".to_string())?;
+    let safe_tag = sanitize_tag(&tag)?;
+    let apk_name = format!("PortalLAN-{safe_tag}-android-universal.apk");
+    let apk_url = format!(
+        "https://github.com/QinIndexCode/PortalLAN/releases/download/{safe_tag}/{apk_name}"
+    );
+    let sums_url = format!(
+        "https://github.com/QinIndexCode/PortalLAN/releases/download/{safe_tag}/SHA256SUMS.txt"
+    );
+    if !is_allowed_https_url(&apk_url) {
+        return Err("Blocked non-official APK download host.".into());
+    }
+    let expected_sha = fetch_sums_sha256(&sums_url, &apk_name, ua);
+    Ok((tag, safe_tag, apk_url, expected_sha))
+}
+
+fn resolve_latest_via_api(ua: &str) -> Result<(String, String, String, Option<String>), String> {
     if !is_allowed_https_url(GITHUB_LATEST_API) {
         return Err("Blocked non-official API URL.".into());
     }
-    let ua = format!("PortalLAN/{current_app_ver}");
     let out = hidden_curl_cmd()
         .args([
             "-sSL",
@@ -181,7 +289,7 @@ pub fn fetch_latest_official_apk(cache_dir: &Path, current_app_ver: &str) -> Res
         .output()
         .map_err(|e| format!("Failed invoking curl.exe: {e}"))?;
     if !out.status.success() {
-        return Err("Failed reaching GitHub Releases. Check PC network/proxy or pick a local APK.".into());
+        return Err("Failed reaching GitHub Releases. Check PC network or pick a local APK.".into());
     }
     let body_full = String::from_utf8(out.stdout)
         .map_err(|_| "Invalid UTF-8 response from GitHub API.".to_string())?;
@@ -191,6 +299,9 @@ pub fn fetch_latest_official_apk(cache_dir: &Path, current_app_ver: &str) -> Res
     let json_body = lines.next().unwrap_or("").trim();
     if !is_allowed_https_url(eff_url) {
         return Err(format!("Blocked unexpected API redirect: {eff_url}"));
+    }
+    if status_str == "403" || status_str == "429" {
+        return Err("GitHub API rate limit reached (HTTP 403/429).".into());
     }
     if status_str != "200" {
         return Err(format!("GitHub API returned HTTP {status_str}."));
@@ -208,14 +319,7 @@ pub fn fetch_latest_official_apk(cache_dir: &Path, current_app_ver: &str) -> Res
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty() && s.len() <= 32)
         .ok_or_else(|| "Missing tag_name in GitHub release.".to_string())?;
-    let safe_tag: String = tag
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-        .collect();
-    if safe_tag.is_empty() {
-        return Err("Invalid release tag characters.".into());
-    }
-
+    let safe_tag = sanitize_tag(&tag)?;
     let assets = rel
         .get("assets")
         .and_then(|v| v.as_array())
@@ -235,11 +339,11 @@ pub fn fetch_latest_official_apk(cache_dir: &Path, current_app_ver: &str) -> Res
     let apk_url = apk_asset
         .get("browser_download_url")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| "APK asset missing download URL.".to_string())?;
-    if !is_allowed_https_url(apk_url) {
+        .ok_or_else(|| "APK asset missing download URL.".to_string())?
+        .to_string();
+    if !is_allowed_https_url(&apk_url) {
         return Err("Blocked non-official APK download host.".into());
     }
-
     let mut expected_sha = extract_api_digest_sha256(apk_asset);
     if expected_sha.is_none() {
         if let Some(sums_url) = assets
@@ -252,32 +356,26 @@ pub fn fetch_latest_official_apk(cache_dir: &Path, current_app_ver: &str) -> Res
             .and_then(|a| a.get("browser_download_url"))
             .and_then(|v| v.as_str())
         {
-            if is_allowed_https_url(sums_url) {
-                if let Ok(sums_out) = hidden_curl_cmd()
-                    .args([
-                        "-sSL",
-                        "--proto",
-                        "=https",
-                        "--tlsv1.2",
-                        "--max-time",
-                        "15",
-                        "--max-redirs",
-                        "5",
-                        "-H",
-                        &format!("User-Agent: {ua}"),
-                        sums_url,
-                    ])
-                    .output()
-                {
-                    if sums_out.status.success() {
-                        if let Ok(txt) = String::from_utf8(sums_out.stdout) {
-                            expected_sha = parse_sha256sums(&txt, apk_name);
-                        }
-                    }
-                }
-            }
+            expected_sha = fetch_sums_sha256(sums_url, apk_name, ua);
         }
     }
+    Ok((tag, safe_tag, apk_url, expected_sha))
+}
+
+/// Downloads the latest official Android APK from GitHub Releases (using system HTTPS/proxy),
+/// preferring the rate-limit-free `github.com/.../releases/latest` redirect + `SHA256SUMS.txt`
+/// and falling back to the REST API if needed. Strictly allowlists GitHub hosts and verifies SHA-256.
+pub fn fetch_latest_official_apk(cache_dir: &Path, current_app_ver: &str) -> Result<CachedApkInfo, String> {
+    let ua = format!("PortalLAN/{current_app_ver}");
+    // Prefer web redirect (no 60 req/hr unauthenticated API limit) whenever SHA256SUMS.txt is present.
+    let (tag, safe_tag, apk_url, expected_sha) = match resolve_latest_via_web(&ua) {
+        Ok(res) if res.3.is_some() => res,
+        Ok(web_res) => match resolve_latest_via_api(&ua) {
+            Ok(api_res) => api_res,
+            Err(_) => web_res,
+        },
+        Err(web_err) => resolve_latest_via_api(&ua).map_err(|_| web_err)?,
+    };
 
     let apk_dir = cache_dir.join("apk");
     std::fs::create_dir_all(&apk_dir)
@@ -320,7 +418,7 @@ pub fn fetch_latest_official_apk(cache_dir: &Path, current_app_ver: &str) -> Res
             "%{url_effective}\n%{http_code}",
             "-o",
             &part_path.to_string_lossy(),
-            apk_url,
+            &apk_url,
         ])
         .output()
         .map_err(|e| format!("Failed downloading APK via curl.exe: {e}"))?;
@@ -909,5 +1007,15 @@ mod tests {
             parse_sha256sums(&sums, "PortalLAN-v1.1.0-android-universal.apk"),
             Some(hash)
         );
+    }
+
+    #[test]
+    fn redirect_tag_extraction_rejects_spoofed_hosts() {
+        let ok = "HTTP/1.1 302 Found\r\nLocation: https://github.com/QinIndexCode/PortalLAN/releases/tag/v1.1.1\r\n";
+        assert_eq!(extract_tag_from_redirect_headers(ok), Some("v1.1.1".into()));
+        let bad = "HTTP/1.1 302 Found\r\nLocation: https://evil.example.com/QinIndexCode/PortalLAN/releases/tag/v9.9.9\r\n";
+        assert_eq!(extract_tag_from_redirect_headers(bad), None);
+        let bad2 = "HTTP/1.1 302 Found\r\nLocation: https://github.com/QinIndexCode/PortalLAN/releases/tag/../../x\r\n";
+        assert_eq!(extract_tag_from_redirect_headers(bad2), None);
     }
 }

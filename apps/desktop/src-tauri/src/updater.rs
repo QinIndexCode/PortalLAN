@@ -2,6 +2,53 @@ use serde::{Deserialize, Serialize};
 use std::process::Command;
 
 const GITHUB_LATEST_API: &str = "https://api.github.com/repos/QinIndexCode/PortalLAN/releases/latest";
+const GITHUB_LATEST_WEB: &str = "https://github.com/QinIndexCode/PortalLAN/releases/latest";
+
+fn check_via_web_redirect(current_version: &str) -> Result<UpdateCheckResult, String> {
+    let mut cmd = Command::new("curl.exe");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let ua = format!("PortalLAN/{current_version}");
+    let out = cmd
+        .args([
+            "-sSI",
+            "--proto",
+            "=https",
+            "--tlsv1.2",
+            "--max-time",
+            "12",
+            "--max-redirs",
+            "0",
+            "-H",
+            &format!("User-Agent: {ua}"),
+            GITHUB_LATEST_WEB,
+        ])
+        .output()
+        .map_err(|e| format!("Failed invoking curl.exe: {e}"))?;
+    if !out.status.success() {
+        return Err("Unable to reach GitHub Releases.".into());
+    }
+    let headers = String::from_utf8_lossy(&out.stdout);
+    let Some(tag) = crate::apk_share::extract_tag_from_redirect_headers(&headers) else {
+        return Err("Unable to determine latest release tag.".into());
+    };
+    let version = tag.trim_start_matches(['v', 'V']).to_string();
+    if !is_newer_version(&tag, current_version) {
+        return Ok(UpdateCheckResult::UpToDate { etag: None });
+    }
+    Ok(UpdateCheckResult::UpdateAvailable(UpdateInfo {
+        html_url: format!("https://github.com/QinIndexCode/PortalLAN/releases/tag/{tag}"),
+        tag_name: tag,
+        version,
+        notes_preview: String::new(),
+        has_apk_asset: true,
+        etag: None,
+    }))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateInfo {
@@ -116,6 +163,10 @@ pub fn check_latest_release(current_version: &str, cached_etag: Option<&str>) ->
 
     if status_code == 304 {
         return Ok(UpdateCheckResult::NotModified);
+    }
+    if status_code == 403 || status_code == 429 {
+        // Unauthenticated api.github.com hit the 60 req/hr IP cap; fall back to the web redirect.
+        return check_via_web_redirect(current_version);
     }
     if status_code != 200 {
         return Err(format!("GitHub API returned HTTP {status_code}."));

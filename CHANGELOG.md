@@ -2,6 +2,12 @@
 
 All notable changes to PortalLAN are documented in this file.
 
+## [1.1.2] - 2026-12-31
+
+### Fixed
+- **GitHub API 403 rate-limit bypass**: APK fetcher now resolves the latest release via the rate-limit-free `github.com/.../releases/latest` HTTPS redirect + `SHA256SUMS.txt` strict verification first (falling back to REST API only when needed); updater falls back to the same redirect path on HTTP `403 / 429`.
+- **Redirect tag validation**: rejected `..` and leading-dot segments in parsed release tags.
+
 ## [1.1.1] - 2026-12-31
 
 ### Fixed
