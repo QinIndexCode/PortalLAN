@@ -13,6 +13,8 @@ export interface LocalNodeStatus {
   agent_inbox_path: string;
   config_root: string;
   storage_error: string | null;
+  ipc_error: string | null;
+  settings_warning?: string | null;
   volume_free_bytes: number;
   volume_total_bytes: number;
   watermark_bytes: number;
@@ -28,6 +30,9 @@ export interface LocalNodeStatus {
   stealth_mode: boolean;
   history_retention_days: number;
   whitelist: string[];
+  app_version: string;
+  proto_version: number;
+  ignored_version?: string | null;
 }
 
 export interface PairedDeviceView {
@@ -41,10 +46,35 @@ export interface PairedDeviceView {
   last_seen_unix: number;
   receive_policy: ReceivePolicy;
   agent_send_allowed: boolean;
+  peer_app_version?: string | null;
+  peer_proto_version?: number | null;
+}
+
+export interface UpdateInfo {
+  tag_name: string;
+  version: string;
+  html_url: string;
+  notes_preview: string;
+  has_apk_asset: boolean;
+  etag: string | null;
+}
+
+export interface TempShareInfo {
+  page_url: string;
+  primary_ip: string;
+  candidate_urls: string[];
+  port: number;
+  version: string;
+  size_bytes: number;
+  sha256_hex: string;
+  expires_at_unix: number;
+  ttl_secs: number;
+  verified: boolean;
 }
 
 export interface TransferRowView {
   id: string;
+  batch_id: string;
   peer_device_id: string;
   peer_alias: string;
   direction: "send" | "recv";
@@ -54,11 +84,18 @@ export interface TransferRowView {
   bytes_total: number | null;
   speed_bps: number;
   eta_secs: number | null;
-  status: "in_progress" | "completed" | "failed" | "cancelled";
+  status: "in_progress" | "cancelling" | "completed" | "failed" | "cancelled";
   source: TransferSource;
   destination: ReceiveDestination;
   error: string | null;
   created_at_unix: number;
+}
+
+export interface SendBatchResponse {
+  batch_id: string;
+  file_count: number;
+  skipped_count: number;
+  skipped_sample: string | null;
 }
 
 export interface QrTicketView {
@@ -100,6 +137,7 @@ export interface ToastState {
   mode: "idle" | "pick" | "progress";
   pending_paths: string[];
   summary_label: string;
+  summary_is_dir: boolean;
   summary_count: number;
   summary_bytes: number;
   summary_size_capped: boolean;

@@ -669,6 +669,9 @@ internal interface UniffiCallbackInterfaceAndroidSpaceBridgeMethod0 : com.sun.jn
 internal interface UniffiCallbackInterfaceByteStreamReaderMethod0 : com.sun.jna.Callback {
     fun callback(`uniffiHandle`: Long,`maxLen`: Int,`uniffiOutReturn`: RustBuffer,uniffiCallStatus: UniffiRustCallStatus,)
 }
+internal interface UniffiCallbackInterfaceSasConfirmCallbackMethod0 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`sasCode`: RustBuffer.ByValue,`peerLabel`: RustBuffer.ByValue,`uniffiOutReturn`: ByteByReference,uniffiCallStatus: UniffiRustCallStatus,)
+}
 @Structure.FieldOrder("onEvent", "uniffiFree")
 internal open class UniffiVTableCallbackInterfaceAndroidEventSink(
     @JvmField internal var `onEvent`: UniffiCallbackInterfaceAndroidEventSinkMethod0? = null,
@@ -736,6 +739,28 @@ internal open class UniffiVTableCallbackInterfaceByteStreamReader(
     }
 
 }
+@Structure.FieldOrder("confirmSas", "uniffiFree")
+internal open class UniffiVTableCallbackInterfaceSasConfirmCallback(
+    @JvmField internal var `confirmSas`: UniffiCallbackInterfaceSasConfirmCallbackMethod0? = null,
+    @JvmField internal var `uniffiFree`: UniffiCallbackInterfaceFree? = null,
+) : Structure() {
+    class UniffiByValue(
+        `confirmSas`: UniffiCallbackInterfaceSasConfirmCallbackMethod0? = null,
+        `uniffiFree`: UniffiCallbackInterfaceFree? = null,
+    ): UniffiVTableCallbackInterfaceSasConfirmCallback(`confirmSas`,`uniffiFree`,), Structure.ByValue
+
+   internal fun uniffiSetValue(other: UniffiVTableCallbackInterfaceSasConfirmCallback) {
+        `confirmSas` = other.`confirmSas`
+        `uniffiFree` = other.`uniffiFree`
+    }
+
+}
+
+
+
+
+
+
 
 
 
@@ -873,6 +898,7 @@ internal interface UniffiLib : Library {
                 uniffiCallbackInterfaceAndroidKeystoreBridge.register(lib)
                 uniffiCallbackInterfaceAndroidSpaceBridge.register(lib)
                 uniffiCallbackInterfaceByteStreamReader.register(lib)
+                uniffiCallbackInterfaceSasConfirmCallback.register(lib)
                 }
         }
         
@@ -912,6 +938,8 @@ internal interface UniffiLib : Library {
     ): Unit
     fun uniffi_portallan_ffi_fn_method_portallanclient_pair_via_manual_sas(`ptr`: Pointer,`addr`: RustBuffer.ByValue,`confirm`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_portallan_ffi_fn_method_portallanclient_pair_via_manual_sas_interactive(`ptr`: Pointer,`addr`: RustBuffer.ByValue,`callback`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_portallan_ffi_fn_method_portallanclient_pair_via_qr(`ptr`: Pointer,`qrUri`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_portallan_ffi_fn_method_portallanclient_probe_discovery_once(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
@@ -927,6 +955,8 @@ internal interface UniffiLib : Library {
     fun uniffi_portallan_ffi_fn_method_portallanclient_send_text(`ptr`: Pointer,`peerDeviceId`: RustBuffer.ByValue,`text`: RustBuffer.ByValue,`asClipboard`: Byte,`source`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Byte
     fun uniffi_portallan_ffi_fn_method_portallanclient_set_agent_send_allowed(`ptr`: Pointer,`deviceId`: RustBuffer.ByValue,`allowed`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    fun uniffi_portallan_ffi_fn_method_portallanclient_set_sas_verifier(`ptr`: Pointer,`verifier`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_portallan_ffi_fn_method_portallanclient_short_fingerprint(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -947,6 +977,8 @@ internal interface UniffiLib : Library {
     fun uniffi_portallan_ffi_fn_init_callback_vtable_androidspacebridge(`vtable`: UniffiVTableCallbackInterfaceAndroidSpaceBridge,
     ): Unit
     fun uniffi_portallan_ffi_fn_init_callback_vtable_bytestreamreader(`vtable`: UniffiVTableCallbackInterfaceByteStreamReader,
+    ): Unit
+    fun uniffi_portallan_ffi_fn_init_callback_vtable_sasconfirmcallback(`vtable`: UniffiVTableCallbackInterfaceSasConfirmCallback,
     ): Unit
     fun ffi_portallan_ffi_rustbuffer_alloc(`size`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -1084,6 +1116,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_portallan_ffi_checksum_method_portallanclient_pair_via_manual_sas(
     ): Short
+    fun uniffi_portallan_ffi_checksum_method_portallanclient_pair_via_manual_sas_interactive(
+    ): Short
     fun uniffi_portallan_ffi_checksum_method_portallanclient_pair_via_qr(
     ): Short
     fun uniffi_portallan_ffi_checksum_method_portallanclient_probe_discovery_once(
@@ -1099,6 +1133,8 @@ internal interface UniffiLib : Library {
     fun uniffi_portallan_ffi_checksum_method_portallanclient_send_text(
     ): Short
     fun uniffi_portallan_ffi_checksum_method_portallanclient_set_agent_send_allowed(
+    ): Short
+    fun uniffi_portallan_ffi_checksum_method_portallanclient_set_sas_verifier(
     ): Short
     fun uniffi_portallan_ffi_checksum_method_portallanclient_short_fingerprint(
     ): Short
@@ -1123,6 +1159,8 @@ internal interface UniffiLib : Library {
     fun uniffi_portallan_ffi_checksum_method_androidspacebridge_query_space(
     ): Short
     fun uniffi_portallan_ffi_checksum_method_bytestreamreader_read_chunk(
+    ): Short
+    fun uniffi_portallan_ffi_checksum_method_sasconfirmcallback_confirm_sas(
     ): Short
     fun ffi_portallan_ffi_uniffi_contract_version(
     ): Int
@@ -1177,6 +1215,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_portallan_ffi_checksum_method_portallanclient_pair_via_manual_sas() != 45357.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_portallan_ffi_checksum_method_portallanclient_pair_via_manual_sas_interactive() != 8782.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_portallan_ffi_checksum_method_portallanclient_pair_via_qr() != 16654.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1199,6 +1240,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_portallan_ffi_checksum_method_portallanclient_set_agent_send_allowed() != 53841.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_portallan_ffi_checksum_method_portallanclient_set_sas_verifier() != 37612.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_portallan_ffi_checksum_method_portallanclient_short_fingerprint() != 52144.toShort()) {
@@ -1225,7 +1269,7 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_portallan_ffi_checksum_method_androideventsink_on_event() != 64476.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_portallan_ffi_checksum_method_androidkeystorebridge_load_wrapped_vault() != 31252.toShort()) {
+    if (lib.uniffi_portallan_ffi_checksum_method_androidkeystorebridge_load_wrapped_vault() != 32671.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_portallan_ffi_checksum_method_androidkeystorebridge_save_wrapped_vault() != 44312.toShort()) {
@@ -1235,6 +1279,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_portallan_ffi_checksum_method_bytestreamreader_read_chunk() != 61919.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_portallan_ffi_checksum_method_sasconfirmcallback_confirm_sas() != 29082.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
 }
@@ -1686,6 +1733,8 @@ public interface PortalLanClientInterface {
     
     fun `pairViaManualSas`(`addr`: kotlin.String, `confirm`: kotlin.Boolean): kotlin.String
     
+    fun `pairViaManualSasInteractive`(`addr`: kotlin.String, `callback`: SasConfirmCallback): FfiDeviceInfo
+    
     fun `pairViaQr`(`qrUri`: kotlin.String): FfiDeviceInfo
     
     fun `probeDiscoveryOnce`(): kotlin.UInt
@@ -1707,6 +1756,8 @@ public interface PortalLanClientInterface {
     fun `sendText`(`peerDeviceId`: kotlin.String, `text`: kotlin.String, `asClipboard`: kotlin.Boolean, `source`: kotlin.String): kotlin.Boolean
     
     fun `setAgentSendAllowed`(`deviceId`: kotlin.String, `allowed`: kotlin.Boolean)
+    
+    fun `setSasVerifier`(`verifier`: SasConfirmCallback?)
     
     fun `shortFingerprint`(): kotlin.String
     
@@ -1959,6 +2010,19 @@ open class PortalLanClient: Disposable, AutoCloseable, PortalLanClientInterface 
     
 
     
+    @Throws(FfiException::class)override fun `pairViaManualSasInteractive`(`addr`: kotlin.String, `callback`: SasConfirmCallback): FfiDeviceInfo {
+            return FfiConverterTypeFfiDeviceInfo.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_portallan_ffi_fn_method_portallanclient_pair_via_manual_sas_interactive(
+        it, FfiConverterString.lower(`addr`),FfiConverterTypeSasConfirmCallback.lower(`callback`),_status)
+}
+    }
+    )
+    }
+    
+
+    
     @Throws(FfiException::class)override fun `pairViaQr`(`qrUri`: kotlin.String): FfiDeviceInfo {
             return FfiConverterTypeFfiDeviceInfo.lift(
     callWithPointer {
@@ -2060,6 +2124,17 @@ open class PortalLanClient: Disposable, AutoCloseable, PortalLanClientInterface 
     uniffiRustCallWithError(FfiException) { _status ->
     UniffiLib.INSTANCE.uniffi_portallan_ffi_fn_method_portallanclient_set_agent_send_allowed(
         it, FfiConverterString.lower(`deviceId`),FfiConverterBoolean.lower(`allowed`),_status)
+}
+    }
+    
+    
+
+    override fun `setSasVerifier`(`verifier`: SasConfirmCallback?)
+        = 
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_portallan_ffi_fn_method_portallanclient_set_sas_verifier(
+        it, FfiConverterOptionalTypeSasConfirmCallback.lower(`verifier`),_status)
 }
     }
     
@@ -2750,7 +2825,12 @@ internal object uniffiCallbackInterfaceAndroidKeystoreBridge {
                 )
             }
             val writeReturn = { value: kotlin.ByteArray? -> uniffiOutReturn.setValue(FfiConverterOptionalByteArray.lower(value)) }
-            uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
+            uniffiTraitInterfaceCallWithError(
+                uniffiCallStatus,
+                makeCall,
+                writeReturn,
+                { e: FfiException -> FfiConverterTypeFfiError.lower(e) }
+            )
         }
     }
     internal object `saveWrappedVault`: UniffiCallbackInterfaceAndroidKeystoreBridgeMethod1 {
@@ -2917,6 +2997,63 @@ public object FfiConverterTypeByteStreamReader: FfiConverterCallbackInterface<By
 
 
 
+
+/**
+ * Implemented in Kotlin to prompt the user to verify the 6-digit SAS code during manual pairing.
+ */
+public interface SasConfirmCallback {
+    
+    fun `confirmSas`(`sasCode`: kotlin.String, `peerLabel`: kotlin.String): kotlin.Boolean
+    
+    companion object
+}
+
+
+
+// Put the implementation in an object so we don't pollute the top-level namespace
+internal object uniffiCallbackInterfaceSasConfirmCallback {
+    internal object `confirmSas`: UniffiCallbackInterfaceSasConfirmCallbackMethod0 {
+        override fun callback(`uniffiHandle`: Long,`sasCode`: RustBuffer.ByValue,`peerLabel`: RustBuffer.ByValue,`uniffiOutReturn`: ByteByReference,uniffiCallStatus: UniffiRustCallStatus,) {
+            val uniffiObj = FfiConverterTypeSasConfirmCallback.handleMap.get(uniffiHandle)
+            val makeCall = { ->
+                uniffiObj.`confirmSas`(
+                    FfiConverterString.lift(`sasCode`),
+                    FfiConverterString.lift(`peerLabel`),
+                )
+            }
+            val writeReturn = { value: kotlin.Boolean -> uniffiOutReturn.setValue(FfiConverterBoolean.lower(value)) }
+            uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
+        }
+    }
+
+    internal object uniffiFree: UniffiCallbackInterfaceFree {
+        override fun callback(handle: Long) {
+            FfiConverterTypeSasConfirmCallback.handleMap.remove(handle)
+        }
+    }
+
+    internal var vtable = UniffiVTableCallbackInterfaceSasConfirmCallback.UniffiByValue(
+        `confirmSas`,
+        uniffiFree,
+    )
+
+    // Registers the foreign callback with the Rust side.
+    // This method is generated for each callback interface.
+    internal fun register(lib: UniffiLib) {
+        lib.uniffi_portallan_ffi_fn_init_callback_vtable_sasconfirmcallback(vtable)
+    }
+}
+
+/**
+ * The ffiConverter which transforms the Callbacks in to handles to pass to Rust.
+ *
+ * @suppress
+ */
+public object FfiConverterTypeSasConfirmCallback: FfiConverterCallbackInterface<SasConfirmCallback>()
+
+
+
+
 /**
  * @suppress
  */
@@ -3038,6 +3175,38 @@ public object FfiConverterOptionalTypeAndroidEventSink: FfiConverterRustBuffer<A
         } else {
             buf.put(1)
             FfiConverterTypeAndroidEventSink.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalTypeSasConfirmCallback: FfiConverterRustBuffer<SasConfirmCallback?> {
+    override fun read(buf: ByteBuffer): SasConfirmCallback? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeSasConfirmCallback.read(buf)
+    }
+
+    override fun allocationSize(value: SasConfirmCallback?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeSasConfirmCallback.allocationSize(value)
+        }
+    }
+
+    override fun write(value: SasConfirmCallback?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeSasConfirmCallback.write(value, buf)
         }
     }
 }

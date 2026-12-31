@@ -78,12 +78,14 @@ pub fn compute_watermark(total_bytes: u64, is_system_volume: bool) -> u64 {
     }
 }
 
-/// Rounds a file size up to the 4 KiB filesystem cluster allocation boundary.
+/// Rounds a file size up to the 4 KiB filesystem cluster allocation boundary without overflowing.
 pub fn align_to_cluster(bytes: u64) -> u64 {
     if bytes == 0 {
         0
     } else {
-        bytes.div_ceil(CLUSTER_ALIGN_BYTES) * CLUSTER_ALIGN_BYTES
+        bytes
+            .div_ceil(CLUSTER_ALIGN_BYTES)
+            .saturating_mul(CLUSTER_ALIGN_BYTES)
     }
 }
 
@@ -274,6 +276,11 @@ pub trait FileSink: Send {
 
     fn bytes_written(&self) -> u64;
 
+    /// Bytes currently held in `VolumeSpaceLedger` by this sink (subtracted during own headroom checks).
+    fn own_reserved_bytes(&self) -> u64 {
+        0
+    }
+
     async fn finalize(
         self: Box<Self>,
         final_total_size: u64,
@@ -313,11 +320,33 @@ pub trait ReceiveStorage: Send + Sync {
         safe_rel_path: &Path,
     ) -> Result<Option<ResumeState>, StorageError>;
 
+    async fn probe_resume_for_peer(
+        &self,
+        _peer_device_id: &str,
+        batch_id: &str,
+        file_id: u32,
+        destination: ReceiveDestination,
+        safe_rel_path: &Path,
+        _expected_total_size: Option<u64>,
+    ) -> Result<Option<ResumeState>, StorageError> {
+        self.probe_resume(batch_id, file_id, destination, safe_rel_path)
+            .await
+    }
+
     async fn open_sink(
         &self,
         spec: FileOpenSpec,
         reservation: SpaceReservation,
     ) -> Result<Box<dyn FileSink>, StorageError>;
+
+    async fn open_sink_for_peer(
+        &self,
+        _peer_device_id: &str,
+        spec: FileOpenSpec,
+        reservation: SpaceReservation,
+    ) -> Result<Box<dyn FileSink>, StorageError> {
+        self.open_sink(spec, reservation).await
+    }
 
     /// Validates that an `UNKNOWN_SIZE` stream still has enough space above the safety watermark.
     fn check_unknown_stream_headroom(&self, current_reserved_other: u64) -> Result<(), SpaceReject> {
@@ -470,5 +499,34 @@ mod tests {
                 0,
             )
             .is_ok());
+    }
+
+    #[test]
+    fn align_to_cluster_never_overflows_or_wraps() {
+        assert_eq!(align_to_cluster(0), 0);
+        assert_eq!(align_to_cluster(1), 4096);
+        assert_eq!(align_to_cluster(4096), 4096);
+        assert_eq!(align_to_cluster(u64::MAX), u64::MAX);
+        assert_eq!(align_to_cluster(u64::MAX - 10), u64::MAX);
+
+        let ledger = VolumeSpaceLedger::new();
+        let info = VolumeSpaceInfo {
+            volume_key: "C:\\".to_string(),
+            total_bytes: 100 * GIB,
+            available_bytes: 50 * GIB,
+            is_system_volume: true,
+        };
+        let err = ledger
+            .reserve(
+                &info,
+                &SpaceRequest {
+                    total_size: Some(u64::MAX),
+                    already_written_bytes: 0,
+                    is_duplicate_skip: false,
+                },
+                0,
+            )
+            .unwrap_err();
+        assert!(err.shortfall_bytes > 0);
     }
 }

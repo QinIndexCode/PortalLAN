@@ -13,47 +13,125 @@ import android.content.pm.ServiceInfo
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
+import dev.portallan.R
 import dev.portallan.ffi.AndroidEventSink
 import dev.portallan.ffi.FfiEvent
+import dev.portallan.ffi.FfiException
 import dev.portallan.ffi.PortalLanClient
+import dev.portallan.ffi.SasConfirmCallback
+import dev.portallan.i18n.AppLocales
 import dev.portallan.io.AndroidSpaceBridgeImpl
 import dev.portallan.io.ContentUriStream
 import dev.portallan.io.MediaStorePublisher
 import dev.portallan.security.AndroidKeystoreVault
 import dev.portallan.ui.MainActivity
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.net.Inet4Address
 import java.net.NetworkInterface
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
+
+data class IncomingSasPrompt(
+    val sasCode: String,
+    val peerLabel: String,
+    val decision: CompletableDeferred<Boolean>,
+    val expiresAtMillis: Long = System.currentTimeMillis() + 30_000L
+)
 
 /**
  * Owns the singleton Rust `PortalLanClient` engine.
- * - Standby mode uses `connectedDevice` foreground service type (avoids Android 15 `dataSync` 6h/24h cap).
- * - Acquires `WifiLock` + `PARTIAL_WAKE_LOCK` strictly during active transfers, releasing immediately after.
+ * - Uses `connectedDevice` foreground service type on API 34+ (avoids Android 15 `dataSync` 6h/24h cap).
+ * - Refcounts `WifiLock` + renewed `PARTIAL_WAKE_LOCK` across concurrent transfers (no 10-min cutoff).
  * - Acquires `MulticastLock` strictly during active stealth discovery probes.
  */
 class PortalLanService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val lockGuard = Any()
+    private var activeLockHolders = 0
     private var wifiLock: WifiManager.WifiLock? = null
     private var wakeLock: PowerManager.WakeLock? = null
+    private var wakeRenewJob: Job? = null
+    private var activeTransfers: Int = 0
+    private var latestStartId: Int = 0
+    private var standbyStartId: Int = 0
+    private var destroyed: Boolean = false
 
     companion object {
         const val CHANNEL_STANDBY = "portallan_standby"
         const val CHANNEL_ALERTS = "portallan_alerts"
+        const val CHANNEL_SAS = "portallan_sas"
         const val NOTIF_ID_STANDBY = 1001
+        private const val NOTIF_ID_SAS = 1002
+        private val serviceLock = Any()
+        private val nextNotifId = AtomicInteger(2000)
+        private val mainHandler = Handler(Looper.getMainLooper())
+        private const val WAKE_LOCK_TIMEOUT_MS = 10 * 60 * 1000L
+        private const val WAKE_LOCK_RENEW_MS = 8 * 60 * 1000L
+        const val MAX_TEXT_UTF8_BYTES = 64_000
+        const val MAX_SHARED_URIS = 200
+        const val MAX_URIS_BINDER_BYTES = 200_000L
+
+        fun exceedsUtf8Limit(text: String, maxBytes: Int = MAX_TEXT_UTF8_BYTES): Boolean {
+            if (text.length > maxBytes) return true
+            return text.toByteArray(Charsets.UTF_8).size > maxBytes
+        }
+
+        internal fun rawErrorMessage(context: Context, err: Throwable?): String {
+            val raw = when (err) {
+                is FfiException.Core -> err.msg
+                is FfiException.Unsupported -> err.msg
+                else -> err?.message
+            }?.trim().orEmpty()
+            return when {
+                raw.contains("single-frame limit", ignoreCase = true) ->
+                    context.getString(R.string.notif_text_too_large)
+                raw.isNotEmpty() -> raw
+                else -> context.getString(R.string.notif_send_offline)
+            }
+        }
+
+        internal fun formatSendError(context: Context, err: Throwable?): String {
+            val raw = when (err) {
+                is FfiException.Core -> err.msg
+                is FfiException.Unsupported -> err.msg
+                else -> err?.message
+            }?.trim().orEmpty()
+            return when {
+                raw.contains("single-frame limit", ignoreCase = true) ->
+                    context.getString(R.string.notif_text_too_large)
+                raw.isNotEmpty() ->
+                    context.getString(R.string.toast_send_failed_reason, raw)
+                else ->
+                    context.getString(R.string.toast_send_failed)
+            }
+        }
 
         const val ACTION_START_STANDBY = "dev.portallan.action.START_STANDBY"
         const val ACTION_STOP = "dev.portallan.action.STOP"
         const val ACTION_SEND_URIS = "dev.portallan.action.SEND_URIS"
+        const val ACTION_SEND_TEXT = "dev.portallan.action.SEND_TEXT"
         const val EXTRA_PEER_ID = "peer_id"
         const val EXTRA_DEST = "destination"
         const val EXTRA_URIS = "uris"
+        const val EXTRA_TEXT = "shared_text"
 
         @Volatile
         var sharedClient: PortalLanClient? = null
@@ -68,61 +146,193 @@ class PortalLanService : Service() {
         @Volatile
         var localMcpToken: String? = null
 
+        private val _standbyState = MutableStateFlow(false)
+        val standbyState: StateFlow<Boolean> = _standbyState
+
+        private val _mcpRunningState = MutableStateFlow(false)
+        val mcpRunningState: StateFlow<Boolean> = _mcpRunningState
+
+        private val _initError = MutableStateFlow<String?>(null)
+        val initError: StateFlow<String?> = _initError
+
+        private val _pendingSasPrompt = MutableStateFlow<IncomingSasPrompt?>(null)
+        val pendingSasPrompt: StateFlow<IncomingSasPrompt?> = _pendingSasPrompt
+
+        private val _outgoingSasPrompt = MutableStateFlow<IncomingSasPrompt?>(null)
+        val outgoingSasPrompt: StateFlow<IncomingSasPrompt?> = _outgoingSasPrompt
+
+        fun setStandbyState(enabled: Boolean) {
+            synchronized(serviceLock) {
+                standbyEnabled = enabled
+                _standbyState.value = enabled
+            }
+        }
+
+        fun setMcpState(url: String?, token: String?) {
+            localMcpUrl = url
+            localMcpToken = token
+            _mcpRunningState.value = url != null
+        }
+
+        fun clearPendingSas(prompt: IncomingSasPrompt) {
+            _pendingSasPrompt.compareAndSet(prompt, null)
+        }
+
+        fun setOutgoingSasPrompt(prompt: IncomingSasPrompt?) {
+            _outgoingSasPrompt.value = prompt
+        }
+
+        fun clearOutgoingSasPrompt(prompt: IncomingSasPrompt) {
+            _outgoingSasPrompt.compareAndSet(prompt, null)
+        }
+
+        fun resetIdentityAndState(context: Context) {
+            val appCtx = context.applicationContext
+            synchronized(this) {
+                sharedClient?.let { client ->
+                    runCatching { client.stopLocalMcp() }
+                    runCatching { client.stop() }
+                }
+                sharedClient = null
+                setMcpState(null, null)
+                AndroidKeystoreVault.resetVault(appCtx)
+                val cfgDir = File(appCtx.noBackupFilesDir, "portallan-cfg")
+                listOf("state.db", "state.db-wal", "state.db-shm", "mcp.json").forEach { name ->
+                    runCatching { File(cfgDir, name).delete() }
+                }
+                _initError.value = null
+            }
+            ensureClient(appCtx)
+        }
+
+        private fun locCtx(context: Context): Context {
+            val appCtx = context.applicationContext
+            return AppLocales.localizedContext(appCtx, AppLocales.currentTag.value)
+        }
+
         fun ensureClient(context: Context): PortalLanClient {
             sharedClient?.let { return it }
             synchronized(this) {
                 sharedClient?.let { return it }
                 val appCtx = context.applicationContext
-                val cfgDir = File(appCtx.noBackupFilesDir, "portallan-cfg").apply { mkdirs() }
-                val stagingDir = File(appCtx.noBackupFilesDir, "portallan-staging").apply { mkdirs() }
-                val devName = "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifEmpty { "Android" }
+                AppLocales.load(appCtx)
+                try {
+                    val cfgDir = File(appCtx.noBackupFilesDir, "portallan-cfg").apply { mkdirs() }
+                    val stagingDir = File(appCtx.noBackupFilesDir, "portallan-staging").apply { mkdirs() }
+                    val devName = "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifEmpty { "Android" }
 
-                val sink = object : AndroidEventSink {
-                    override fun onEvent(event: FfiEvent) {
-                        when (event.kind) {
-                            "file_received" -> {
-                                val displayName = event.secondaryText ?: "file"
-                                val published = MediaStorePublisher.publish(
-                                    appCtx,
-                                    event.primaryText,
-                                    displayName,
-                                    event.destination
-                                )
-                                notifyReceived(
-                                    appCtx,
-                                    if (event.source == "mcp") "[MCP] 已接收文件" else "已接收文件",
-                                    "$displayName → ${if (event.destination == "agent_inbox") "agent-inbox" else "PortalLAN"} ($published)"
-                                )
-                            }
-                            "text_received" -> {
-                                if (event.asClipboard) {
-                                    val cm = appCtx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                    cm.setPrimaryClip(ClipData.newPlainText("PortalLAN", event.primaryText))
+                    val sink = object : AndroidEventSink {
+                        override fun onEvent(event: FfiEvent) {
+                            val lctx = locCtx(appCtx)
+                            when (event.kind) {
+                                "file_received" -> {
+                                    val displayName = event.secondaryText ?: "file"
+                                    val pub = MediaStorePublisher.publish(
+                                        appCtx,
+                                        event.primaryText,
+                                        displayName,
+                                        event.destination
+                                    )
+                                    if (pub.ok) {
+                                        val title = lctx.getString(
+                                            if (event.source == "mcp") R.string.notif_recv_file_mcp else R.string.notif_recv_file
+                                        )
+                                        val contentIntent = pub.uri?.let { uri ->
+                                            Intent(Intent.ACTION_VIEW).apply {
+                                                setDataAndType(uri, pub.mimeType)
+                                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                                            }
+                                        }
+                                        notifyReceived(
+                                            appCtx,
+                                            title,
+                                            "${pub.displayName} → ${pub.displayLocation}",
+                                            contentIntent
+                                        )
+                                    } else {
+                                        notifyReceived(
+                                            appCtx,
+                                            lctx.getString(R.string.notif_recv_publish_failed),
+                                            lctx.getString(
+                                                R.string.notif_recv_publish_failed_body,
+                                                pub.displayName,
+                                                pub.error ?: lctx.getString(R.string.toast_unknown_error)
+                                            )
+                                        )
+                                    }
                                 }
-                                notifyReceived(
-                                    appCtx,
-                                    if (event.source == "mcp") "[MCP] 收到文本" else "收到文本",
-                                    event.primaryText.take(120)
-                                )
+                                "text_received" -> {
+                                    val tooLarge = exceedsUtf8Limit(event.primaryText)
+                                    if (event.asClipboard && !tooLarge) {
+                                        mainHandler.post {
+                                            runCatching {
+                                                val cm = appCtx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                                cm.setPrimaryClip(ClipData.newPlainText("PortalLAN", event.primaryText))
+                                            }
+                                        }
+                                    }
+                                    val title = lctx.getString(
+                                        if (event.source == "mcp") R.string.notif_recv_text_mcp else R.string.notif_recv_text
+                                    )
+                                    val preview = event.primaryText.take(120)
+                                    val body = if (tooLarge) {
+                                        "${lctx.getString(R.string.notif_text_too_large)}\n$preview"
+                                    } else {
+                                        preview
+                                    }
+                                    notifyReceived(appCtx, title, body)
+                                }
                             }
                         }
                     }
-                }
 
-                val client = PortalLanClient(
-                    deviceName = devName,
-                    configDir = cfgDir.absolutePath,
-                    stagingReceiveDir = stagingDir.absolutePath,
-                    preferredTcpPort = 41900u,
-                    preferredUdpPort = 41901u,
-                    enableUdpDiscovery = true,
-                    keystore = AndroidKeystoreVault(appCtx),
-                    spaceBridge = AndroidSpaceBridgeImpl(appCtx),
-                    eventSink = sink
-                )
-                client.start()
-                sharedClient = client
-                return client
+                    val client = PortalLanClient(
+                        deviceName = devName,
+                        configDir = cfgDir.absolutePath,
+                        stagingReceiveDir = stagingDir.absolutePath,
+                        preferredTcpPort = 41900u,
+                        preferredUdpPort = 41901u,
+                        enableUdpDiscovery = true,
+                        keystore = AndroidKeystoreVault(appCtx),
+                        spaceBridge = AndroidSpaceBridgeImpl(appCtx),
+                        eventSink = sink
+                    )
+                    client.setSasVerifier(object : SasConfirmCallback {
+                        override fun confirmSas(sasCode: String, peerLabel: String): Boolean {
+                            val prompt = IncomingSasPrompt(
+                                sasCode = sasCode,
+                                peerLabel = peerLabel,
+                                decision = CompletableDeferred(),
+                                expiresAtMillis = System.currentTimeMillis() + 30_000L
+                            )
+                            if (!_pendingSasPrompt.compareAndSet(null, prompt)) {
+                                return false
+                            }
+                            notifyIncomingSas(appCtx, peerLabel, sasCode)
+                            return try {
+                                runBlocking {
+                                    withTimeoutOrNull(30_000L) { prompt.decision.await() } ?: false
+                                }
+                            } finally {
+                                cancelIncomingSasNotification(appCtx)
+                                clearPendingSas(prompt)
+                            }
+                        }
+                    })
+                    client.start()
+                    Thread({
+                        runCatching { MediaStorePublisher.cleanupStalePending(appCtx) }
+                    }, "portallan-mediastore-cleanup").apply {
+                        isDaemon = true
+                        start()
+                    }
+                    sharedClient = client
+                    _initError.value = null
+                    return client
+                } catch (e: Exception) {
+                    _initError.value = e.message ?: e.javaClass.simpleName
+                    throw e
+                }
             }
         }
 
@@ -137,50 +347,120 @@ class PortalLanService : Service() {
             }
         }
 
+        internal fun rankLanInterface(name: String?): Int? {
+            val lower = name.orEmpty().lowercase(Locale.ROOT)
+            if (lower.isEmpty()) return null
+            val excluded = listOf("tun", "tap", "ppp", "rmnet", "ccmni", "p2p", "wg", "tailscale")
+            if (excluded.any { lower.startsWith(it) }) return null
+            return if (lower.startsWith("wlan") || lower.startsWith("eth")) 0 else 1
+        }
+
         fun localLanIps(): List<String> {
-            val ips = mutableListOf<String>()
+            val preferred = LinkedHashSet<String>()
+            val others = LinkedHashSet<String>()
             try {
                 val ifaces = NetworkInterface.getNetworkInterfaces()
                 while (ifaces.hasMoreElements()) {
                     val iface = ifaces.nextElement()
                     if (!iface.isUp || iface.isLoopback) continue
+                    val rank = rankLanInterface(iface.name) ?: continue
                     val addrs = iface.inetAddresses
                     while (addrs.hasMoreElements()) {
                         val a = addrs.nextElement()
                         if (a is Inet4Address && !a.isLoopbackAddress && a.isSiteLocalAddress) {
-                            a.hostAddress?.let { ips.add(it) }
+                            val host = a.hostAddress ?: continue
+                            if (rank == 0) preferred.add(host) else others.add(host)
                         }
                     }
                 }
             } catch (_: Exception) {
             }
-            return ips
+            return (preferred + others).toList()
         }
 
         private fun ensureChannels(context: Context) {
+            val lctx = locCtx(context)
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            if (nm.getNotificationChannel(CHANNEL_STANDBY) == null) {
-                nm.createNotificationChannel(
-                    NotificationChannel(CHANNEL_STANDBY, "常驻待命", NotificationManager.IMPORTANCE_LOW)
+            nm.createNotificationChannel(
+                NotificationChannel(
+                    CHANNEL_STANDBY,
+                    lctx.getString(R.string.channel_standby_name),
+                    NotificationManager.IMPORTANCE_LOW
                 )
-            }
-            if (nm.getNotificationChannel(CHANNEL_ALERTS) == null) {
-                nm.createNotificationChannel(
-                    NotificationChannel(CHANNEL_ALERTS, "传输通知", NotificationManager.IMPORTANCE_DEFAULT)
+            )
+            nm.createNotificationChannel(
+                NotificationChannel(
+                    CHANNEL_ALERTS,
+                    lctx.getString(R.string.channel_alerts_name),
+                    NotificationManager.IMPORTANCE_DEFAULT
                 )
-            }
+            )
+            nm.createNotificationChannel(
+                NotificationChannel(
+                    CHANNEL_SAS,
+                    lctx.getString(R.string.channel_sas_name),
+                    NotificationManager.IMPORTANCE_HIGH
+                )
+            )
         }
 
-        private fun notifyReceived(context: Context, title: String, body: String) {
+        private fun notifyIncomingSas(context: Context, peerLabel: String, sasCode: String) {
+            ensureChannels(context)
+            val lctx = locCtx(context)
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val openMain = Intent(context, MainActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            val pi = PendingIntent.getActivity(
+                context,
+                NOTIF_ID_SAS,
+                openMain,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            val notif = NotificationCompat.Builder(context, CHANNEL_SAS)
+                .setSmallIcon(android.R.drawable.ic_lock_lock)
+                .setContentTitle(lctx.getString(R.string.notif_sas_title))
+                .setContentText(lctx.getString(R.string.notif_sas_body, peerLabel, sasCode))
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setCategory(NotificationCompat.CATEGORY_CALL)
+                .setContentIntent(pi)
+                .setTimeoutAfter(30_000L)
+                .setAutoCancel(true)
+                .build()
+            nm.notify(NOTIF_ID_SAS, notif)
+        }
+
+        private fun cancelIncomingSasNotification(context: Context) {
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.cancel(NOTIF_ID_SAS)
+        }
+
+        private fun notifyReceived(
+            context: Context,
+            title: String,
+            body: String,
+            contentIntent: Intent? = null
+        ) {
             ensureChannels(context)
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val fallbackIntent = Intent(context, MainActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            }
+            val pi = PendingIntent.getActivity(
+                context,
+                nextNotifId.getAndIncrement(),
+                contentIntent ?: fallbackIntent,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
             val notif = NotificationCompat.Builder(context, CHANNEL_ALERTS)
                 .setSmallIcon(android.R.drawable.stat_sys_download_done)
                 .setContentTitle(title)
                 .setContentText(body)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+                .setContentIntent(pi)
                 .setAutoCancel(true)
                 .build()
-            nm.notify((System.currentTimeMillis() and 0x7FFF).toInt(), notif)
+            nm.notify(nextNotifId.getAndIncrement(), notif)
         }
     }
 
@@ -188,128 +468,456 @@ class PortalLanService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        synchronized(serviceLock) {
+            destroyed = false
+            activeTransfers = 0
+            latestStartId = 0
+            standbyStartId = 0
+        }
+        AppLocales.load(this)
         ensureChannels(this)
     }
 
+    override fun onDestroy() {
+        synchronized(serviceLock) {
+            destroyed = true
+            activeTransfers = 0
+            standbyEnabled = false
+            _standbyState.value = false
+        }
+        wakeRenewJob?.cancel()
+        wakeRenewJob = null
+        scope.cancel()
+        synchronized(lockGuard) {
+            activeLockHolders = 0
+            wifiLock?.let { if (it.isHeld) it.release() }
+            wifiLock = null
+            wakeLock?.let { if (it.isHeld) it.release() }
+            wakeLock = null
+        }
+        super.onDestroy()
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        wakeRenewJob?.cancel()
+        wakeRenewJob = null
+        synchronized(lockGuard) {
+            activeLockHolders = 0
+            wifiLock?.let { if (it.isHeld) it.release() }
+            wifiLock = null
+            wakeLock?.let { if (it.isHeld) it.release() }
+            wakeLock = null
+        }
+        synchronized(serviceLock) {
+            standbyEnabled = false
+            _standbyState.value = false
+            activeTransfers = 0
+            destroyed = true
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelfResult(latestStartId.coerceAtLeast(startId))
+        }
+    }
+
+    private fun restoreOrStopIfIdleLocked() {
+        if (!destroyed && activeTransfers == 0) {
+            if (standbyEnabled) {
+                startForegroundCompat(
+                    locCtx(this).getString(R.string.notif_standby_text),
+                    showProgress = false
+                )
+            } else {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelfResult(latestStartId)
+            }
+        }
+    }
+
+    private fun finishTransferAndMaybeStop(startId: Int) {
+        synchronized(serviceLock) {
+            activeTransfers = (activeTransfers - 1).coerceAtLeast(0)
+            if (!destroyed && activeTransfers == 0) {
+                if (standbyEnabled) {
+                    startForegroundCompat(
+                        locCtx(this).getString(R.string.notif_standby_text),
+                        showProgress = false
+                    )
+                } else {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelfResult(latestStartId.coerceAtLeast(startId))
+                }
+            }
+        }
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val lctx = locCtx(this)
+        ensureChannels(this)
+
         when (intent?.action) {
             ACTION_STOP -> {
-                standbyEnabled = false
+                synchronized(serviceLock) {
+                    if (startId > latestStartId) {
+                        latestStartId = startId
+                    }
+                    standbyEnabled = false
+                    _standbyState.value = false
+                }
                 sharedClient?.stopLocalMcp()
-                localMcpUrl = null
-                localMcpToken = null
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
+                setMcpState(null, null)
+                synchronized(serviceLock) {
+                    if (!destroyed && activeTransfers == 0 && !standbyEnabled) {
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                        stopSelfResult(latestStartId)
+                    }
+                }
                 return START_NOT_STICKY
             }
-            ACTION_SEND_URIS -> {
-                val peerId = intent.getStringExtra(EXTRA_PEER_ID) ?: return START_NOT_STICKY
-                val dest = intent.getStringExtra(EXTRA_DEST) ?: "default"
-                @Suppress("DEPRECATION")
-                val uris = intent.getParcelableArrayListExtra<Uri>(EXTRA_URIS) ?: arrayListOf()
-                startForegroundCompat(
-                    "正在发送 ${uris.size} 个文件…",
-                    isActiveTransfer = true
-                )
+            ACTION_SEND_TEXT -> {
+                val peerId = intent.getStringExtra(EXTRA_PEER_ID)
+                val sharedText = intent.getStringExtra(EXTRA_TEXT)
+                if (peerId.isNullOrBlank() || sharedText.isNullOrEmpty()) {
+                    synchronized(serviceLock) {
+                        if (startId > latestStartId) latestStartId = startId
+                        if (!destroyed) {
+                            startForegroundCompat(lctx.getString(R.string.notif_preparing), showProgress = false)
+                            restoreOrStopIfIdleLocked()
+                        }
+                    }
+                    return START_NOT_STICKY
+                }
+                if (exceedsUtf8Limit(sharedText)) {
+                    synchronized(serviceLock) {
+                        if (startId > latestStartId) latestStartId = startId
+                        if (!destroyed) {
+                            startForegroundCompat(lctx.getString(R.string.notif_preparing), showProgress = false)
+                            restoreOrStopIfIdleLocked()
+                        }
+                    }
+                    notifyReceived(
+                        this,
+                        lctx.getString(R.string.notif_send_failed),
+                        lctx.getString(R.string.notif_text_too_large)
+                    )
+                    return START_NOT_STICKY
+                }
+                val accepted = synchronized(serviceLock) {
+                    if (startId > latestStartId) latestStartId = startId
+                    if (destroyed) {
+                        false
+                    } else {
+                        activeTransfers++
+                        startForegroundCompat(lctx.getString(R.string.notif_sending_text), showProgress = true)
+                        true
+                    }
+                }
+                if (!accepted) return START_NOT_STICKY
                 scope.launch {
                     acquireTransferLocks()
                     try {
                         val client = ensureClient(this@PortalLanService)
-                        try {
-                            client.connectPaired(peerId, null)
-                        } catch (_: Exception) {
+                        runCatching { client.connectPaired(peerId, null) }
+                        val sendRes = runCatching {
+                            client.sendText(peerId, sharedText, true, "user")
                         }
-                        var ok = 0
-                        for (uri in uris) {
-                            try {
-                                val r = ContentUriStream.sendUri(this@PortalLanService, client, peerId, uri, dest)
-                                ok += r.completedCount.toInt()
-                            } catch (e: Exception) {
-                                notifyReceived(this@PortalLanService, "发送失败", e.message ?: "error")
+                        val doneCtx = locCtx(this@PortalLanService)
+                        sendRes.fold(
+                            onSuccess = { ok ->
+                                if (ok) {
+                                    notifyReceived(
+                                        this@PortalLanService,
+                                        doneCtx.getString(R.string.notif_text_sent),
+                                        sharedText.take(120)
+                                    )
+                                } else {
+                                    notifyReceived(
+                                        this@PortalLanService,
+                                        doneCtx.getString(R.string.notif_send_failed),
+                                        doneCtx.getString(R.string.notif_send_offline)
+                                    )
+                                }
+                            },
+                            onFailure = { err ->
+                                notifyReceived(
+                                    this@PortalLanService,
+                                    doneCtx.getString(R.string.notif_send_failed),
+                                    rawErrorMessage(doneCtx, err)
+                                )
                             }
-                        }
+                        )
+                    } catch (e: Exception) {
+                        val errCtx = locCtx(this@PortalLanService)
                         notifyReceived(
                             this@PortalLanService,
-                            "发送完成 ($ok/${uris.size})",
-                            if (dest == "agent_inbox") "已投递至 PC agent-inbox" else "已送达目标设备"
+                            errCtx.getString(R.string.notif_send_failed),
+                            rawErrorMessage(errCtx, e)
                         )
                     } finally {
                         releaseTransferLocks()
-                        if (standbyEnabled) {
-                            startForegroundCompat("常驻待命 · 监听已配对设备", isActiveTransfer = false)
-                        } else {
-                            stopForeground(STOP_FOREGROUND_REMOVE)
-                            stopSelf()
+                        finishTransferAndMaybeStop(startId)
+                    }
+                }
+                return START_NOT_STICKY
+            }
+            ACTION_SEND_URIS -> {
+                val peerId = intent.getStringExtra(EXTRA_PEER_ID)
+                val dest = intent.getStringExtra(EXTRA_DEST) ?: "default"
+                @Suppress("DEPRECATION")
+                val uris = intent.getParcelableArrayListExtra<Uri>(EXTRA_URIS) ?: arrayListOf()
+                if (peerId.isNullOrBlank() || uris.isEmpty()) {
+                    synchronized(serviceLock) {
+                        if (startId > latestStartId) latestStartId = startId
+                        if (!destroyed) {
+                            startForegroundCompat(lctx.getString(R.string.notif_preparing), showProgress = false)
+                            restoreOrStopIfIdleLocked()
                         }
+                    }
+                    return START_NOT_STICKY
+                }
+
+                val accepted = synchronized(serviceLock) {
+                    if (startId > latestStartId) latestStartId = startId
+                    if (destroyed) {
+                        false
+                    } else {
+                        activeTransfers++
+                        startForegroundCompat(
+                            lctx.getString(R.string.notif_sending_count, uris.size),
+                            showProgress = true
+                        )
+                        true
+                    }
+                }
+                if (!accepted) return START_NOT_STICKY
+                scope.launch {
+                    acquireTransferLocks()
+                    try {
+                        val client = ensureClient(this@PortalLanService)
+                        val connected = runCatching { client.connectPaired(peerId, null) }
+                        if (connected.isFailure) {
+                            val errCtx = locCtx(this@PortalLanService)
+                            notifyReceived(
+                                this@PortalLanService,
+                                errCtx.getString(R.string.notif_send_failed),
+                                rawErrorMessage(errCtx, connected.exceptionOrNull())
+                            )
+                            return@launch
+                        }
+                        var ok = 0
+                        var failed = 0
+                        var cancelled = 0
+                        var lastError: String? = null
+                        for ((idx, uri) in uris.withIndex()) {
+                            if (ContentUriStream.isDisallowedAppPrivateUri(this@PortalLanService, uri)) {
+                                val errCtx = locCtx(this@PortalLanService)
+                                failed++
+                                lastError = errCtx.getString(R.string.toast_private_uri_blocked)
+                                continue
+                            }
+                            val meta = ContentUriStream.queryMeta(this@PortalLanService, uri)
+                            updateNotification(
+                                locCtx(this@PortalLanService).getString(
+                                    R.string.notif_sending_progress,
+                                    idx + 1,
+                                    uris.size,
+                                    meta.displayName
+                                ),
+                                showProgress = true
+                            )
+                            try {
+                                val r = ContentUriStream.sendUri(this@PortalLanService, client, peerId, uri, dest)
+                                val cOk = r.completedCount.toInt()
+                                val cFail = r.failedCount.toInt()
+                                val cCancel = r.cancelledCount.toInt()
+                                ok += cOk
+                                failed += cFail
+                                cancelled += cCancel
+                                if (cFail > 0 || cCancel > 0 || cOk == 0) {
+                                    val errCtx = locCtx(this@PortalLanService)
+                                    val reason = r.message.takeIf { it.isNotBlank() }
+                                        ?: errCtx.getString(R.string.notif_error_generic)
+                                    lastError = "${meta.displayName}: $reason"
+                                }
+                            } catch (e: Exception) {
+                                val errCtx = locCtx(this@PortalLanService)
+                                failed++
+                                lastError = "${meta.displayName}: ${rawErrorMessage(errCtx, e)}"
+                            }
+                        }
+                        val doneCtx = locCtx(this@PortalLanService)
+                        val total = uris.size
+                        when {
+                            failed == 0 && cancelled == 0 && ok >= total -> {
+                                notifyReceived(
+                                    this@PortalLanService,
+                                    doneCtx.getString(R.string.notif_send_done, ok, total),
+                                    doneCtx.getString(
+                                        if (dest == "agent_inbox") R.string.notif_send_done_inbox else R.string.notif_send_done_default
+                                    )
+                                )
+                            }
+                            ok > 0 -> {
+                                val counts = doneCtx.getString(R.string.notif_send_partial_counts, failed, cancelled)
+                                val body = if (!lastError.isNullOrBlank()) "$counts · $lastError" else counts
+                                notifyReceived(
+                                    this@PortalLanService,
+                                    doneCtx.getString(R.string.notif_send_partial, ok, total),
+                                    body
+                                )
+                            }
+                            cancelled > 0 && failed == 0 -> {
+                                notifyReceived(
+                                    this@PortalLanService,
+                                    doneCtx.getString(R.string.notif_send_cancelled, cancelled, total),
+                                    lastError ?: doneCtx.getString(R.string.notif_error_generic)
+                                )
+                            }
+                            else -> {
+                                notifyReceived(
+                                    this@PortalLanService,
+                                    doneCtx.getString(R.string.notif_send_failed),
+                                    lastError ?: doneCtx.getString(R.string.notif_error_generic)
+                                )
+                            }
+                        }
+                    } catch (e: Exception) {
+                        val errCtx = locCtx(this@PortalLanService)
+                        notifyReceived(
+                            this@PortalLanService,
+                            errCtx.getString(R.string.notif_send_failed),
+                            rawErrorMessage(errCtx, e)
+                        )
+                    } finally {
+                        releaseTransferLocks()
+                        finishTransferAndMaybeStop(startId)
                     }
                 }
                 return START_NOT_STICKY
             }
             else -> {
-                standbyEnabled = true
-                ensureClient(this)
-                startForegroundCompat("常驻待命 · 监听已配对设备", isActiveTransfer = false)
+                val accepted = synchronized(serviceLock) {
+                    if (startId > latestStartId) latestStartId = startId
+                    if (destroyed) {
+                        false
+                    } else {
+                        standbyStartId = startId
+                        standbyEnabled = true
+                        _standbyState.value = true
+                        // Always enter foreground immediately before async Rust/Keystore initialization.
+                        startForegroundCompat(lctx.getString(R.string.notif_standby_text), showProgress = false)
+                        true
+                    }
+                }
+                if (!accepted) return START_NOT_STICKY
+                scope.launch {
+                    runCatching { ensureClient(this@PortalLanService) }
+                        .onFailure { err ->
+                            val errCtx = locCtx(this@PortalLanService)
+                            notifyReceived(
+                                this@PortalLanService,
+                                errCtx.getString(R.string.init_error_title),
+                                err.message ?: errCtx.getString(R.string.toast_unknown_error)
+                            )
+                            synchronized(serviceLock) {
+                                if (standbyStartId == startId) {
+                                    standbyEnabled = false
+                                    _standbyState.value = false
+                                }
+                                if (!destroyed && activeTransfers == 0 && !standbyEnabled) {
+                                    stopForeground(STOP_FOREGROUND_REMOVE)
+                                    stopSelfResult(latestStartId)
+                                }
+                            }
+                        }
+                }
                 return START_STICKY
             }
         }
     }
 
-    private fun startForegroundCompat(text: String, isActiveTransfer: Boolean) {
+    private fun buildForegroundNotification(text: String, showProgress: Boolean): Notification {
         val pi = PendingIntent.getActivity(
             this,
             0,
-            Intent(this, MainActivity::class.java),
+            Intent(this, MainActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            },
             PendingIntent.FLAG_IMMUTABLE
         )
-        val notif: Notification = NotificationCompat.Builder(this, CHANNEL_STANDBY)
-            .setSmallIcon(android.R.drawable.stat_notify_sync_noanim)
+        return NotificationCompat.Builder(this, CHANNEL_STANDBY)
+            .setSmallIcon(
+                if (showProgress) android.R.drawable.stat_sys_upload
+                else android.R.drawable.stat_notify_sync_noanim
+            )
             .setContentTitle("PortalLAN")
             .setContentText(text)
             .setContentIntent(pi)
             .setOngoing(true)
+            .setProgress(0, 0, showProgress)
             .build()
+    }
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val fgsType = if (isActiveTransfer && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
-            } else {
-                0
-            }
-            if (fgsType != 0) {
-                startForeground(NOTIF_ID_STANDBY, notif, fgsType)
-            } else {
-                startForeground(NOTIF_ID_STANDBY, notif)
-            }
+    private fun updateNotification(text: String, showProgress: Boolean) {
+        synchronized(serviceLock) {
+            if (destroyed) return
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.notify(NOTIF_ID_STANDBY, buildForegroundNotification(text, showProgress))
+        }
+    }
+
+    private fun startForegroundCompat(text: String, showProgress: Boolean) {
+        val notif = buildForegroundNotification(text, showProgress)
+        // Always stay on connectedDevice on API 34+ to avoid Android 15 dataSync 6h/24h timeout caps.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(NOTIF_ID_STANDBY, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
         } else {
             startForeground(NOTIF_ID_STANDBY, notif)
         }
     }
 
     private fun acquireTransferLocks() {
-        val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-        val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-        } else {
-            @Suppress("DEPRECATION")
-            WifiManager.WIFI_MODE_FULL_HIGH_PERF
-        }
-        wifiLock = wm.createWifiLock(mode, "PortalLAN_Transfer").apply {
-            setReferenceCounted(false)
-            acquire()
-        }
-        val pm = applicationContext.getSystemService(Context.POWER_SERVICE) as PowerManager
-        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "PortalLAN:Transfer").apply {
-            setReferenceCounted(false)
-            acquire(10 * 60 * 1000L)
+        synchronized(lockGuard) {
+            activeLockHolders++
+            if (activeLockHolders > 1) return
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                @Suppress("DEPRECATION")
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wifiLock = wm.createWifiLock(mode, "PortalLAN_Transfer").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+            val pm = applicationContext.getSystemService(Context.POWER_SERVICE) as PowerManager
+            val wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "PortalLAN:Transfer").apply {
+                setReferenceCounted(false)
+                acquire(WAKE_LOCK_TIMEOUT_MS)
+            }
+            wakeLock = wl
+            wakeRenewJob?.cancel()
+            wakeRenewJob = scope.launch {
+                while (isActive) {
+                    delay(WAKE_LOCK_RENEW_MS)
+                    synchronized(lockGuard) {
+                        if (activeLockHolders <= 0) return@launch
+                        wakeLock?.acquire(WAKE_LOCK_TIMEOUT_MS)
+                    }
+                }
+            }
         }
     }
 
     private fun releaseTransferLocks() {
-        wifiLock?.let { if (it.isHeld) it.release() }
-        wifiLock = null
-        wakeLock?.let { if (it.isHeld) it.release() }
-        wakeLock = null
+        synchronized(lockGuard) {
+            if (activeLockHolders > 0) activeLockHolders--
+            if (activeLockHolders > 0) return
+            wakeRenewJob?.cancel()
+            wakeRenewJob = null
+            wifiLock?.let { if (it.isHeld) it.release() }
+            wifiLock = null
+            wakeLock?.let { if (it.isHeld) it.release() }
+            wakeLock = null
+        }
     }
 }

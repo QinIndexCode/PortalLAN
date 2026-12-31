@@ -49,6 +49,15 @@ jobs:
           New-Item -ItemType Directory -Force -Path $dir | Out-Null
           Copy-Item apps/desktop/src-tauri/target/release/portallan-desktop.exe $dir/
           Copy-Item target/release/portallan-mcp-bridge.exe $dir/
+          $loader = "apps/desktop/src-tauri/target/release/WebView2Loader.dll"
+          if (Test-Path $loader) {
+            Copy-Item $loader $dir/
+          }
+          $bytes = [System.IO.File]::ReadAllBytes("$dir/portallan-desktop.exe")
+          $ascii = [System.Text.Encoding]::ASCII.GetString($bytes)
+          if ($ascii -match '(?i)WebView2Loader\.dll' -and -not (Test-Path "$dir/WebView2Loader.dll")) {
+            throw "portallan-desktop.exe references WebView2Loader.dll, but it is missing from $dir/"
+          }
           Copy-Item LICENSE, README.md, README.zh-CN.md $dir/
           Compress-Archive -Path "$dir/*" -DestinationPath "PortalLAN-$tag-windows-x64.zip" -Force
 
@@ -123,6 +132,10 @@ jobs:
         with:
           merge-multiple: true
           path: release-assets
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: sha256sum PortalLAN-*.zip PortalLAN-*.apk > SHA256SUMS.txt
 
       - uses: softprops/action-gh-release@v2
         with:

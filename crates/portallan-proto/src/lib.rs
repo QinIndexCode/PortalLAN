@@ -33,8 +33,16 @@ pub const FRAME_HEADER_LEN: usize = 8;
 /// Maximum inner payload length excluding frame header.
 pub const MAX_FRAME_PAYLOAD_LEN: usize = MAX_FRAME_LEN - FRAME_HEADER_LEN;
 
-/// Maximum inline text message size (1 MiB, split across frames if needed).
+/// Maximum inline text message size (1 MiB, reserved for future multi-frame splitting).
+/// Note: single-frame `TextMsg` transport enforces `MAX_SINGLE_FRAME_TEXT_BYTES` / `MAX_FRAME_PAYLOAD_LEN`.
 pub const MAX_TEXT_MSG_BYTES: usize = 1_048_576;
+
+/// Maximum UTF-8 byte length guaranteed to fit inside a single encrypted `TextMsg` frame
+/// (leaves headroom below `MAX_FRAME_PAYLOAD_LEN` for CBOR encoding and metadata).
+pub const MAX_SINGLE_FRAME_TEXT_BYTES: usize = 64_000;
+
+/// Upper bound on declared file size accepted in `FileOpen` (1 PiB) to prevent overflow/DoS.
+pub const MAX_SAFE_FILE_SIZE_BYTES: u64 = 1_u64 << 50;
 
 /// Default ports.
 pub const DEFAULT_TCP_PORT: u16 = 41_900;

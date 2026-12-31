@@ -1,10 +1,12 @@
 package dev.portallan.ui
 
 import android.Manifest
+import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color as AndroidColor
 import android.net.Uri
 import android.os.Build
@@ -12,13 +14,22 @@ import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -35,6 +46,7 @@ import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -42,6 +54,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -49,25 +62,32 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
-import com.journeyapps.barcodescanner.ScanContract
-import com.journeyapps.barcodescanner.ScanOptions
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import dev.portallan.R
 import dev.portallan.ffi.FfiDeviceInfo
 import dev.portallan.ffi.FfiQrTicket
 import dev.portallan.ffi.FfiSpaceSummary
 import dev.portallan.ffi.FfiTransferSummary
+import dev.portallan.ffi.SasConfirmCallback
 import dev.portallan.i18n.AppLocales
+import dev.portallan.i18n.AppThemePrefs
 import dev.portallan.i18n.ProvidePortalLocale
+import dev.portallan.service.IncomingSasPrompt
 import dev.portallan.service.PortalLanService
 import dev.portallan.ui.theme.LocalPortalPalette
 import dev.portallan.ui.theme.PortalMark
 import dev.portallan.ui.theme.PortalPalette
 import dev.portallan.ui.theme.PortalTheme
 import dev.portallan.ui.theme.monoStyle
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.Locale
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -77,17 +97,34 @@ class MainActivity : ComponentActivity() {
         )
         super.onCreate(savedInstanceState)
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 10)
+        if (savedInstanceState == null) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                    != PackageManager.PERMISSION_GRANTED
+                ) {
+                    requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 10)
+                }
+            } else if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                if (ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                    != PackageManager.PERMISSION_GRANTED
+                ) {
+                    requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), 11)
+                }
+            }
         }
 
         AppLocales.load(this)
+        AppThemePrefs.load(this)
         setContent {
             val sysDark = isSystemInDarkTheme()
-            var dark by remember { mutableStateOf(sysDark) }
+            val themeMode by AppThemePrefs.mode.collectAsState()
+            val dark = AppThemePrefs.isDark(themeMode, sysDark)
             ProvidePortalLocale {
                 PortalTheme(dark = dark) {
-                    PortalLanApp(dark = dark, onToggleTheme = { dark = !dark })
+                    PortalLanApp(
+                        dark = dark,
+                        onToggleTheme = { AppThemePrefs.setDark(this, !dark) }
+                    )
                 }
             }
         }
@@ -116,8 +153,14 @@ private fun PortalLanApp(dark: Boolean, onToggleTheme: () -> Unit) {
     var manualBusy by remember { mutableStateOf(false) }
 
     var toastMessage by remember { mutableStateOf<String?>(null) }
-    var standbyOn by remember { mutableStateOf(PortalLanService.standbyEnabled) }
-    var mcpRunning by remember { mutableStateOf(PortalLanService.localMcpUrl != null) }
+    val standbyOn by PortalLanService.standbyState.collectAsState()
+    val mcpRunning by PortalLanService.mcpRunningState.collectAsState()
+    val initError by PortalLanService.initError.collectAsState()
+    val incomingSasPrompt by PortalLanService.pendingSasPrompt.collectAsState()
+    val outgoingSasPrompt by PortalLanService.outgoingSasPrompt.collectAsState()
+    var confirmUnpairTarget by remember { mutableStateOf<FfiDeviceInfo?>(null) }
+    var confirmResetIdentity by remember { mutableStateOf(false) }
+    val lifecycleOwner = LocalLifecycleOwner.current
 
     fun showToast(msg: String) {
         toastMessage = msg
@@ -130,31 +173,38 @@ private fun PortalLanApp(dark: Boolean, onToggleTheme: () -> Unit) {
         }
     }
 
-    fun refreshAll() {
-        scope.launch {
-            withContext(Dispatchers.IO) {
+    suspend fun refreshAllOnce() {
+        val snapshot = withContext(Dispatchers.IO) {
+            runCatching {
                 val client = PortalLanService.ensureClient(ctx)
                 val fp = client.shortFingerprint()
                 val lp = client.localPort().toInt()
                 val devs = runCatching { client.listPairedDevices() }.getOrDefault(emptyList())
                 val hist = runCatching { client.listHistory(25u) }.getOrDefault(emptyList())
                 val sp = runCatching { client.volumeSpaceSummary() }.getOrNull()
-                withContext(Dispatchers.Main) {
-                    fingerprint = fp
-                    port = lp
-                    devices = devs
-                    history = hist
-                    space = sp
-                }
+                Triple(fp to lp, devs to hist, sp)
             }
+        }
+        snapshot.onSuccess { (idPair, lists, sp) ->
+            fingerprint = idPair.first
+            port = idPair.second
+            devices = lists.first
+            history = lists.second
+            space = sp
         }
     }
 
-    LaunchedEffect(Unit) {
-        refreshAll()
-        while (true) {
-            delay(2000)
-            refreshAll()
+    fun refreshAll() {
+        scope.launch { refreshAllOnce() }
+    }
+
+    LaunchedEffect(lifecycleOwner, initError) {
+        if (initError != null) return@LaunchedEffect
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                refreshAllOnce()
+                delay(2000)
+            }
         }
     }
 
@@ -173,8 +223,17 @@ private fun PortalLanApp(dark: Boolean, onToggleTheme: () -> Unit) {
         }
     }
 
-    val scanLauncher = rememberLauncherForActivityResult(ScanContract()) { result ->
-        val content = result.contents ?: return@rememberLauncherForActivityResult
+    val scanLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode != Activity.RESULT_OK) return@rememberLauncherForActivityResult
+        val data = result.data ?: return@rememberLauncherForActivityResult
+        if (data.getBooleanExtra(QrScannerActivity.EXTRA_OPEN_DIRECT, false)) {
+            manualError = null
+            showManualSheet = true
+            return@rememberLauncherForActivityResult
+        }
+        val content = data.getStringExtra(QrScannerActivity.EXTRA_QR_RESULT) ?: return@rememberLauncherForActivityResult
         scope.launch {
             val msg = withContext(Dispatchers.IO) {
                 runCatching {
@@ -192,41 +251,73 @@ private fun PortalLanApp(dark: Boolean, onToggleTheme: () -> Unit) {
         }
     }
 
-    val pickTarget = remember { mutableStateOf<String?>(null) }
-    val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+    val pickTarget = rememberSaveable { mutableStateOf<String?>(null) }
+    val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris: List<Uri> ->
         val peerId = pickTarget.value ?: return@rememberLauncherForActivityResult
-        if (uri == null) return@rememberLauncherForActivityResult
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        if (uris.size > PortalLanService.MAX_SHARED_URIS) {
+            showToast(ctx.getString(R.string.toast_too_many_items, PortalLanService.MAX_SHARED_URIS))
+            return@rememberLauncherForActivityResult
+        }
+        val totalUriBytes = uris.sumOf { it.toString().toByteArray(Charsets.UTF_8).size.toLong() }
+        if (totalUriBytes > PortalLanService.MAX_URIS_BINDER_BYTES) {
+            showToast(ctx.getString(R.string.toast_service_start_failed, "Intent payload exceeds limit"))
+            return@rememberLauncherForActivityResult
+        }
         val intent = Intent(ctx, PortalLanService::class.java).apply {
             action = PortalLanService.ACTION_SEND_URIS
             putExtra(PortalLanService.EXTRA_PEER_ID, peerId)
             putExtra(PortalLanService.EXTRA_DEST, "default")
-            putParcelableArrayListExtra(PortalLanService.EXTRA_URIS, arrayListOf(uri))
+            putParcelableArrayListExtra(PortalLanService.EXTRA_URIS, ArrayList(uris))
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            clipData = ClipData.newRawUri("portallan_pick", uri)
+            val clip = ClipData.newRawUri("portallan_pick", uris.first())
+            for (i in 1 until uris.size) {
+                clip.addItem(ClipData.Item(uris[i]))
+            }
+            clipData = clip
+        }
+        uris.forEach { uri ->
+            runCatching {
+                ctx.grantUriPermission(ctx.packageName, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
         }
         runCatching {
-            ctx.grantUriPermission(ctx.packageName, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        ContextCompat.startForegroundService(ctx, intent)
-        showToast(ctx.getString(R.string.toast_streaming_sent))
+            ContextCompat.startForegroundService(ctx, intent)
+        }.fold(
+            onSuccess = {
+                showToast(ctx.getString(R.string.toast_streaming_sent))
+            },
+            onFailure = { err ->
+                showToast(
+                    ctx.getString(
+                        R.string.toast_service_start_failed,
+                        err.message ?: ctx.getString(R.string.toast_unknown_error)
+                    )
+                )
+            }
+        )
     }
 
     val openScanner: () -> Unit = {
-        val opts = ScanOptions().apply {
-            setPrompt(ctx.getString(R.string.scan_prompt))
-            setBeepEnabled(false)
-            setOrientationLocked(true)
-        }
-        scanLauncher.launch(opts)
+        scanLauncher.launch(Intent(ctx, QrScannerActivity::class.java))
     }
 
     val openMyQr: () -> Unit = {
         scope.launch {
-            val t = withContext(Dispatchers.IO) {
-                val ips = PortalLanService.localLanIps()
-                PortalLanService.ensureClient(ctx).createQrPairing(ips, 60u)
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val c = PortalLanService.ensureClient(ctx)
+                    check(c.localPort() > 0u) { ctx.getString(R.string.toast_node_not_ready) }
+                    val ips = PortalLanService.localLanIps()
+                    c.createQrPairing(ips, 60u)
+                }
             }
-            qrTicket = t
+            res.fold(
+                onSuccess = { qrTicket = it },
+                onFailure = {
+                    showToast(it.message ?: ctx.getString(R.string.toast_node_not_ready))
+                }
+            )
         }
     }
 
@@ -235,7 +326,24 @@ private fun PortalLanApp(dark: Boolean, onToggleTheme: () -> Unit) {
             .fillMaxSize()
             .background(p.canvas)
     ) {
-        if (showSettings) {
+        AnimatedContent(
+            targetState = showSettings,
+            transitionSpec = {
+                if (targetState) {
+                    (slideInHorizontally(tween(220, easing = FastOutSlowInEasing)) { it / 10 } +
+                        fadeIn(tween(180))) togetherWith
+                        (slideOutHorizontally(tween(200, easing = FastOutSlowInEasing)) { -it / 16 } +
+                            fadeOut(tween(140)))
+                } else {
+                    (slideInHorizontally(tween(220, easing = FastOutSlowInEasing)) { -it / 12 } +
+                        fadeIn(tween(180))) togetherWith
+                        (slideOutHorizontally(tween(200, easing = FastOutSlowInEasing)) { it / 10 } +
+                            fadeOut(tween(140)))
+                }
+            },
+            label = "mainSettingsTransition"
+        ) { inSettings ->
+        if (inSettings) {
             SettingsScreen(
                 p = p,
                 fingerprint = fingerprint,
@@ -245,7 +353,6 @@ private fun PortalLanApp(dark: Boolean, onToggleTheme: () -> Unit) {
                 mcpRunning = mcpRunning,
                 onBack = { showSettings = false },
                 onToggleStandby = { enable ->
-                    standbyOn = enable
                     val intent = Intent(ctx, PortalLanService::class.java).apply {
                         action = if (enable) {
                             PortalLanService.ACTION_START_STANDBY
@@ -253,36 +360,63 @@ private fun PortalLanApp(dark: Boolean, onToggleTheme: () -> Unit) {
                             PortalLanService.ACTION_STOP
                         }
                     }
-                    if (enable) {
-                        ContextCompat.startForegroundService(ctx, intent)
-                    } else {
-                        ctx.startService(intent)
+                    val started = runCatching {
+                        if (enable) {
+                            ContextCompat.startForegroundService(ctx, intent)
+                        } else {
+                            ctx.startService(intent)
+                        }
                     }
-                    showToast(
-                        ctx.getString(
-                            if (enable) R.string.toast_standby_on else R.string.toast_standby_off
-                        )
+                    started.fold(
+                        onSuccess = {
+                            PortalLanService.setStandbyState(enable)
+                            showToast(
+                                ctx.getString(
+                                    if (enable) R.string.toast_standby_on else R.string.toast_standby_off
+                                )
+                            )
+                        },
+                        onFailure = {
+                            PortalLanService.setStandbyState(false)
+                            showToast(
+                                ctx.getString(
+                                    R.string.toast_standby_failed,
+                                    it.message ?: ctx.getString(R.string.toast_unknown_error)
+                                )
+                            )
+                        }
                     )
                 },
                 onToggleMcp = { enable ->
                     scope.launch {
-                        withContext(Dispatchers.IO) {
-                            val c = PortalLanService.ensureClient(ctx)
-                            if (enable) {
-                                val info = c.startLocalMcp(41921u, emptyList())
-                                PortalLanService.localMcpUrl = info.url
-                                PortalLanService.localMcpToken = info.token
-                            } else {
-                                c.stopLocalMcp()
-                                PortalLanService.localMcpUrl = null
-                                PortalLanService.localMcpToken = null
+                        val res = withContext(Dispatchers.IO) {
+                            runCatching {
+                                val c = PortalLanService.ensureClient(ctx)
+                                if (enable) {
+                                    val info = c.startLocalMcp(41921u, emptyList())
+                                    PortalLanService.setMcpState(info.url, info.token)
+                                } else {
+                                    c.stopLocalMcp()
+                                    PortalLanService.setMcpState(null, null)
+                                }
                             }
                         }
-                        mcpRunning = enable
-                        showToast(
-                            ctx.getString(
-                                if (enable) R.string.toast_mcp_on else R.string.toast_mcp_off
-                            )
+                        res.fold(
+                            onSuccess = {
+                                showToast(
+                                    ctx.getString(
+                                        if (enable) R.string.toast_mcp_on else R.string.toast_mcp_off
+                                    )
+                                )
+                            },
+                            onFailure = {
+                                showToast(
+                                    ctx.getString(
+                                        R.string.toast_mcp_failed,
+                                        it.message ?: ctx.getString(R.string.toast_unknown_error)
+                                    )
+                                )
+                            }
                         )
                     }
                 },
@@ -293,25 +427,43 @@ private fun PortalLanApp(dark: Boolean, onToggleTheme: () -> Unit) {
                     showToast(ctx.getString(R.string.toast_token_copied))
                 },
                 onBatteryGuide = {
+                    val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     runCatching {
-                        ctx.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                        ctx.startActivity(intent)
+                    }.onFailure {
+                        showToast(ctx.getString(R.string.toast_open_settings_failed))
                     }
                 },
                 onCleanupOrphans = {
                     scope.launch {
-                        val freed = withContext(Dispatchers.IO) {
-                            PortalLanService.ensureClient(ctx).cleanupOrphans()
+                        val res = withContext(Dispatchers.IO) {
+                            runCatching { PortalLanService.ensureClient(ctx).cleanupOrphans() }
                         }
-                        showToast(ctx.getString(R.string.toast_freed, fmtBytes(freed.toLong())))
-                        refreshAll()
+                        res.fold(
+                            onSuccess = { freed ->
+                                showToast(ctx.getString(R.string.toast_freed, fmtBytes(freed.toLong())))
+                                refreshAll()
+                            },
+                            onFailure = {
+                                showToast(it.message ?: ctx.getString(R.string.toast_unknown_error))
+                            }
+                        )
                     }
                 },
                 onProbe = {
                     scope.launch {
-                        val count = withContext(Dispatchers.IO) {
-                            PortalLanService.probeDiscoveryWithMulticastLock(ctx)
+                        val res = withContext(Dispatchers.IO) {
+                            runCatching { PortalLanService.probeDiscoveryWithMulticastLock(ctx) }
                         }
-                        showToast(ctx.getString(R.string.toast_probed, count.toInt()))
+                        res.fold(
+                            onSuccess = { count ->
+                                showToast(ctx.getString(R.string.toast_probed, count.toInt()))
+                            },
+                            onFailure = {
+                                showToast(it.message ?: ctx.getString(R.string.toast_unknown_error))
+                            }
+                        )
                     }
                 },
             )
@@ -461,6 +613,47 @@ private fun PortalLanApp(dark: Boolean, onToggleTheme: () -> Unit) {
                         }
                     }
 
+                    if (initError != null) {
+                        item {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(p.ledErrorSoft)
+                                    .border(1.dp, p.ledError.copy(alpha = 0.5f), RoundedCornerShape(12.dp))
+                                    .padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    stringResource(R.string.init_error_title),
+                                    color = p.ledError,
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    initError.orEmpty(),
+                                    style = monoStyle(11f, p.inkSecondary)
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedButton(
+                                        onClick = { refreshAll() },
+                                        shape = RoundedCornerShape(8.dp),
+                                        border = BorderStroke(1.dp, p.ledError.copy(alpha = 0.6f))
+                                    ) {
+                                        Text(stringResource(R.string.retry), color = p.ledError, fontSize = 12.5.sp)
+                                    }
+                                    OutlinedButton(
+                                        onClick = { confirmResetIdentity = true },
+                                        shape = RoundedCornerShape(8.dp),
+                                        border = BorderStroke(1.dp, p.borderStrong)
+                                    ) {
+                                        Text(stringResource(R.string.reset_identity), color = p.inkPrimary, fontSize = 12.5.sp)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     if (devices.isEmpty()) {
                         item {
                             EmptyDevicesCard(p = p, onScan = openScanner)
@@ -476,30 +669,48 @@ private fun PortalLanApp(dark: Boolean, onToggleTheme: () -> Unit) {
                                 },
                                 onSendClipboard = {
                                     val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                    val text = cm.primaryClip?.getItemAt(0)?.text?.toString()
+                                    val text = cm.primaryClip
+                                        ?.takeIf { it.itemCount > 0 }
+                                        ?.getItemAt(0)
+                                        ?.coerceToText(ctx)
+                                        ?.toString()
                                     if (text.isNullOrEmpty()) {
                                         showToast(ctx.getString(R.string.toast_clipboard_empty))
+                                    } else if (PortalLanService.exceedsUtf8Limit(text)) {
+                                        showToast(ctx.getString(R.string.notif_text_too_large))
                                     } else {
                                         scope.launch {
-                                            val ok = withContext(Dispatchers.IO) {
+                                            val res = withContext(Dispatchers.IO) {
                                                 runCatching {
                                                     val c = PortalLanService.ensureClient(ctx)
                                                     runCatching { c.connectPaired(dev.deviceId, null) }
                                                     c.sendText(dev.deviceId, text, true, "user")
-                                                }.getOrDefault(false)
+                                                }
                                             }
                                             showToast(
-                                                if (ok) ctx.getString(R.string.toast_clipboard_sent, dev.alias)
-                                                else ctx.getString(R.string.toast_send_failed)
+                                                res.fold(
+                                                    onSuccess = { ok ->
+                                                        if (ok) ctx.getString(R.string.toast_clipboard_sent, dev.alias)
+                                                        else ctx.getString(R.string.toast_send_failed)
+                                                    },
+                                                    onFailure = { err ->
+                                                        PortalLanService.formatSendError(ctx, err)
+                                                    }
+                                                )
                                             )
                                         }
                                     }
                                 },
                                 onToggleAgent = {
                                     scope.launch {
-                                        withContext(Dispatchers.IO) {
-                                            PortalLanService.ensureClient(ctx)
-                                                .setAgentSendAllowed(dev.deviceId, !dev.agentSendAllowed)
+                                        val res = withContext(Dispatchers.IO) {
+                                            runCatching {
+                                                PortalLanService.ensureClient(ctx)
+                                                    .setAgentSendAllowed(dev.deviceId, !dev.agentSendAllowed)
+                                            }
+                                        }
+                                        res.onFailure {
+                                            showToast(it.message ?: ctx.getString(R.string.toast_unknown_error))
                                         }
                                         refreshAll()
                                     }
@@ -520,13 +731,7 @@ private fun PortalLanApp(dark: Boolean, onToggleTheme: () -> Unit) {
                                     }
                                 },
                                 onRevoke = {
-                                    scope.launch {
-                                        withContext(Dispatchers.IO) {
-                                            PortalLanService.ensureClient(ctx).revokeDevice(dev.deviceId)
-                                        }
-                                        showToast(ctx.getString(R.string.toast_revoked, dev.alias))
-                                        refreshAll()
-                                    }
+                                    confirmUnpairTarget = dev
                                 }
                             )
                         }
@@ -609,6 +814,7 @@ private fun PortalLanApp(dark: Boolean, onToggleTheme: () -> Unit) {
                 }
             }
         }
+        }
 
         // Floating precision toast above footer/nav bar
         AnimatedVisibility(
@@ -636,11 +842,13 @@ private fun PortalLanApp(dark: Boolean, onToggleTheme: () -> Unit) {
 
     // QR Pairing Modal Bottom Sheet
     qrTicket?.let { ticket ->
-        val bmp = remember(ticket.uri) { QrUtils.renderQr(ticket.uri, 420) }
+        val bmp = remember(ticket.uri) { QrUtils.renderQr(ticket.uri, 440) }
         ModalBottomSheet(
             onDismissRequest = {
                 scope.launch {
-                    withContext(Dispatchers.IO) { PortalLanService.ensureClient(ctx).closePairWindow() }
+                    withContext(Dispatchers.IO) {
+                        runCatching { PortalLanService.ensureClient(ctx).closePairWindow() }
+                    }
                 }
                 qrTicket = null
             },
@@ -684,7 +892,7 @@ private fun PortalLanApp(dark: Boolean, onToggleTheme: () -> Unit) {
                 if (bmp != null) {
                     Box(
                         modifier = Modifier
-                            .size(204.dp)
+                            .size(220.dp)
                             .clip(RoundedCornerShape(14.dp))
                             .background(Color.White)
                             .border(1.dp, p.border, RoundedCornerShape(14.dp))
@@ -699,6 +907,11 @@ private fun PortalLanApp(dark: Boolean, onToggleTheme: () -> Unit) {
                     }
                 }
                 Spacer(Modifier.height(16.dp))
+                val animatedPairFraction by animateFloatAsState(
+                    targetValue = (pairRemaining / 60f).coerceIn(0f, 1f),
+                    animationSpec = tween(durationMillis = 480, easing = LinearEasing),
+                    label = "qrCountdown"
+                )
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -708,7 +921,7 @@ private fun PortalLanApp(dark: Boolean, onToggleTheme: () -> Unit) {
                 ) {
                     Box(
                         modifier = Modifier
-                            .fillMaxWidth((pairRemaining / 60f).coerceIn(0f, 1f))
+                            .fillMaxWidth(animatedPairFraction)
                             .fillMaxHeight()
                             .background(p.accent)
                     )
@@ -794,15 +1007,33 @@ private fun PortalLanApp(dark: Boolean, onToggleTheme: () -> Unit) {
                             scope.launch {
                                 val res = withContext(Dispatchers.IO) {
                                     runCatching {
-                                        PortalLanService.ensureClient(ctx).pairViaManualSas(target, true)
+                                        val client = PortalLanService.ensureClient(ctx)
+                                        client.pairViaManualSasInteractive(target, object : SasConfirmCallback {
+                                            override fun confirmSas(sasCode: String, peerLabel: String): Boolean {
+                                                val prompt = IncomingSasPrompt(
+                                                    sasCode = sasCode,
+                                                    peerLabel = peerLabel,
+                                                    decision = CompletableDeferred(),
+                                                    expiresAtMillis = System.currentTimeMillis() + 30_000L
+                                                )
+                                                PortalLanService.setOutgoingSasPrompt(prompt)
+                                                return try {
+                                                    runBlocking {
+                                                        withTimeoutOrNull(30_000L) { prompt.decision.await() } ?: false
+                                                    }
+                                                } finally {
+                                                    PortalLanService.clearOutgoingSasPrompt(prompt)
+                                                }
+                                            }
+                                        })
                                     }
                                 }
                                 manualBusy = false
                                 res.fold(
-                                    onSuccess = {
+                                    onSuccess = { dev ->
                                         showManualSheet = false
                                         manualAddr = ""
-                                        showToast(ctx.getString(R.string.toast_paired, it))
+                                        showToast(ctx.getString(R.string.toast_paired, dev.alias))
                                         refreshAll()
                                     },
                                     onFailure = {
@@ -831,6 +1062,192 @@ private fun PortalLanApp(dark: Boolean, onToggleTheme: () -> Unit) {
             }
         }
     }
+
+    val activeSas = outgoingSasPrompt ?: incomingSasPrompt
+    activeSas?.let { prompt ->
+        var sasRemainingSecs by remember(prompt.expiresAtMillis) {
+            mutableIntStateOf(
+                ((prompt.expiresAtMillis - System.currentTimeMillis() + 999L) / 1000L)
+                    .toInt()
+                    .coerceIn(0, 30)
+            )
+        }
+        LaunchedEffect(prompt.expiresAtMillis) {
+            while (true) {
+                val rem = ((prompt.expiresAtMillis - System.currentTimeMillis() + 999L) / 1000L)
+                    .toInt()
+                    .coerceIn(0, 30)
+                sasRemainingSecs = rem
+                if (rem == 0) {
+                    prompt.decision.complete(false)
+                    break
+                }
+                delay(250)
+            }
+        }
+        AlertDialog(
+            onDismissRequest = { prompt.decision.complete(false) },
+            containerColor = p.surface,
+            title = {
+                Text(
+                    stringResource(R.string.sas_dialog_title),
+                    color = p.inkPrimary,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(
+                        stringResource(R.string.sas_dialog_body, prompt.peerLabel),
+                        color = p.inkSecondary,
+                        fontSize = 13.sp
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(p.canvas)
+                            .border(1.dp, p.borderStrong, RoundedCornerShape(10.dp))
+                            .padding(vertical = 14.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            prompt.sasCode,
+                            style = monoStyle(26f, p.inkPrimary, FontWeight.SemiBold)
+                        )
+                    }
+                    Text(
+                        stringResource(R.string.sas_expires_in, sasRemainingSecs),
+                        style = monoStyle(10.5f, p.inkTertiary),
+                        modifier = Modifier.align(Alignment.CenterHorizontally)
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { prompt.decision.complete(false) }) {
+                    Text(stringResource(R.string.sas_reject), color = p.inkSecondary)
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = { prompt.decision.complete(true) },
+                    shape = RoundedCornerShape(8.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = p.accent,
+                        contentColor = p.accentInk
+                    )
+                ) {
+                    Text(stringResource(R.string.sas_confirm))
+                }
+            }
+        )
+    }
+
+    if (confirmResetIdentity) {
+        AlertDialog(
+            onDismissRequest = { confirmResetIdentity = false },
+            containerColor = p.surface,
+            title = {
+                Text(
+                    stringResource(R.string.reset_identity_title),
+                    color = p.inkPrimary,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            },
+            text = {
+                Text(
+                    stringResource(R.string.reset_identity_body),
+                    color = p.inkSecondary,
+                    fontSize = 13.sp
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmResetIdentity = false }) {
+                    Text(stringResource(R.string.cancel), color = p.inkSecondary)
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        confirmResetIdentity = false
+                        scope.launch {
+                            val res = withContext(Dispatchers.IO) {
+                                runCatching { PortalLanService.resetIdentityAndState(ctx) }
+                            }
+                            res.fold(
+                                onSuccess = {
+                                    showToast(ctx.getString(R.string.toast_reset_done))
+                                    refreshAll()
+                                },
+                                onFailure = {
+                                    showToast(it.message ?: ctx.getString(R.string.toast_unknown_error))
+                                }
+                            )
+                        }
+                    },
+                    shape = RoundedCornerShape(8.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = p.ledError,
+                        contentColor = Color.White
+                    )
+                ) {
+                    Text(stringResource(R.string.reset_identity_confirm))
+                }
+            }
+        )
+    }
+
+    confirmUnpairTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { confirmUnpairTarget = null },
+            containerColor = p.surface,
+            title = {
+                Text(
+                    stringResource(R.string.unpair_confirm_title, target.alias),
+                    color = p.inkPrimary,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            },
+            text = {
+                Text(
+                    stringResource(R.string.unpair_confirm_body),
+                    color = p.inkSecondary,
+                    fontSize = 13.sp
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmUnpairTarget = null }) {
+                    Text(stringResource(R.string.cancel), color = p.inkSecondary)
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        confirmUnpairTarget = null
+                        scope.launch {
+                            withContext(Dispatchers.IO) {
+                                runCatching {
+                                    PortalLanService.ensureClient(ctx).revokeDevice(target.deviceId)
+                                }
+                            }
+                            showToast(ctx.getString(R.string.toast_revoked, target.alias))
+                            refreshAll()
+                        }
+                    },
+                    shape = RoundedCornerShape(8.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = p.ledError,
+                        contentColor = Color.White
+                    )
+                ) {
+                    Text(stringResource(R.string.unpair))
+                }
+            }
+        )
+    }
 }
 
 @Composable
@@ -842,14 +1259,21 @@ private fun HeaderIconButton(
 ) {
     Box(
         modifier = Modifier
-            .size(32.dp)
-            .clip(RoundedCornerShape(8.dp))
-            .background(p.canvas)
-            .border(1.dp, p.border, RoundedCornerShape(8.dp))
+            .size(48.dp)
+            .clip(RoundedCornerShape(10.dp))
             .clickable(onClick = onClick),
         contentAlignment = Alignment.Center
     ) {
-        Icon(icon, desc, tint = p.inkSecondary, modifier = Modifier.size(16.dp))
+        Box(
+            modifier = Modifier
+                .size(32.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .background(p.canvas)
+                .border(1.dp, p.border, RoundedCornerShape(8.dp)),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(icon, desc, tint = p.inkSecondary, modifier = Modifier.size(16.dp))
+        }
     }
 }
 
@@ -874,7 +1298,14 @@ private fun SurfaceActionButton(
     ) {
         Icon(icon, null, tint = p.inkSecondary, modifier = Modifier.size(15.dp))
         Spacer(Modifier.width(5.dp))
-        Text(label, color = p.inkPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+        Text(
+            label,
+            color = p.inkPrimary,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
     }
 }
 
@@ -1019,7 +1450,7 @@ private fun DeviceListCard(
                 Text(stringResource(R.string.send), color = p.inkPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
             }
             Box {
-                IconButton(onClick = { menuOpen = true }, modifier = Modifier.size(32.dp)) {
+                IconButton(onClick = { menuOpen = true }, modifier = Modifier.size(48.dp)) {
                     Icon(Icons.Outlined.MoreVert, stringResource(R.string.more_actions), tint = p.inkSecondary, modifier = Modifier.size(18.dp))
                 }
                 DropdownMenu(
@@ -1156,6 +1587,7 @@ private fun SettingsScreen(
     onCleanupOrphans: () -> Unit,
     onProbe: () -> Unit,
 ) {
+    BackHandler(onBack = onBack)
     Column(modifier = Modifier.fillMaxSize().background(p.canvas)) {
         Column(
             modifier = Modifier
@@ -1286,10 +1718,10 @@ private fun SettingsScreen(
                 }
             }
 
-            item { SectionLabel(stringResource(R.string.section_storage), p) }
-            item {
-                SettingsGroup(p) {
-                    space?.let { sp ->
+            space?.let { sp ->
+                item { SectionLabel(stringResource(R.string.section_storage), p) }
+                item {
+                    SettingsGroup(p) {
                         val total = sp.totalBytes.toDouble().coerceAtLeast(1.0)
                         val avail = sp.availableBytes.toDouble()
                         val usedRatio = ((total - avail) / total).toFloat().coerceIn(0f, 1f)
@@ -1460,5 +1892,5 @@ private fun fmtBytes(bytes: Long): String {
         v /= 1024
         idx++
     }
-    return if (idx == 0) "$bytes B" else String.format("%.1f %s", v, units[idx])
+    return if (idx == 0) "$bytes B" else String.format(Locale.US, "%.1f %s", v, units[idx])
 }

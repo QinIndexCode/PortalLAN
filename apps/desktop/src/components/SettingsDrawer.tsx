@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   ArrowLeft,
   Copy,
@@ -12,9 +12,11 @@ import {
   FolderOpen,
   FolderPlus,
   ExternalLink,
+  RefreshCw,
+  Smartphone,
 } from "lucide-react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import type { AuditLogView, LocalNodeStatus } from "../types";
+import type { AuditLogView, LocalNodeStatus, UpdateInfo } from "../types";
 import { formatBytes, formatClock } from "../lib/format";
 import { api } from "../lib/api";
 import { useI18n } from "../i18n";
@@ -24,48 +26,91 @@ interface SettingsDrawerProps {
   audits: AuditLogView[];
   onClose: () => void;
   onRefresh: () => void;
+  onOpenGetAndroid: () => void;
+  onUpdateFound: (info: UpdateInfo) => void;
 }
 
-export function SettingsDrawer({ status, audits, onClose, onRefresh }: SettingsDrawerProps) {
+export function SettingsDrawer({
+  status,
+  audits,
+  onClose,
+  onRefresh,
+  onOpenGetAndroid,
+  onUpdateFound,
+}: SettingsDrawerProps) {
   const { locale, setLocale, supportedLocales, t } = useI18n();
   const [recvInput, setRecvInput] = useState(status.receive_root);
   const [whitelistText, setWhitelistText] = useState(status.whitelist.join("\n"));
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [confirmClear, setConfirmClear] = useState(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateMsg, setUpdateMsg] = useState<string | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
+  const copiedTimerRef = useRef<number | null>(null);
+  const confirmClearTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     setRecvInput(status.receive_root);
   }, [status.receive_root]);
 
+  useEffect(() => {
+    setWhitelistText(status.whitelist.join("\n"));
+  }, [status.whitelist.join("\n")]);
+
+  useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
+      if (confirmClearTimerRef.current !== null) window.clearTimeout(confirmClearTimerRef.current);
+    };
+  }, []);
+
   const browseReceiveRoot = async () => {
-    const picked = await api.pickFolder(recvInput || status.receive_root, t("dialogs.pickReceiveRoot"));
-    if (picked) {
-      await applyReceiveRoot(picked);
+    try {
+      const picked = await api.pickFolder(recvInput || status.receive_root, t("dialogs.pickReceiveRoot"));
+      if (picked) {
+        await applyReceiveRoot(picked);
+      }
+    } catch (e) {
+      setMsg(t("settings.msgActionFailed", { err: String(e) }));
     }
   };
 
   const addWhitelistFolder = async () => {
-    const picked = await api.pickFolder(undefined, t("dialogs.pickWhitelist"));
-    if (!picked) return;
-    const current = whitelistText
-      .split(/\r?\n/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-    if (!current.some((d) => d.toLowerCase() === picked.toLowerCase())) {
-      current.push(picked);
-      setWhitelistText(current.join("\n"));
-      await api.setWhitelist(current);
-      setMsg(t("settings.msgWhitelistAdded", { path: picked }));
-      onRefresh();
-    } else {
-      setMsg(t("settings.msgWhitelistExists"));
+    try {
+      const picked = await api.pickFolder(undefined, t("dialogs.pickWhitelist"));
+      if (!picked) return;
+      const current = whitelistText
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (!current.some((d) => d.toLowerCase() === picked.toLowerCase())) {
+        current.push(picked);
+        setWhitelistText(current.join("\n"));
+        await api.setWhitelist(current);
+        setMsg(t("settings.msgWhitelistAdded", { path: picked }));
+        onRefresh();
+      } else {
+        setMsg(t("settings.msgWhitelistExists"));
+      }
+    } catch (e) {
+      setMsg(t("settings.msgActionFailed", { err: String(e) }));
     }
   };
 
   const copyText = async (key: string, value: string) => {
-    await navigator.clipboard.writeText(value);
-    setCopiedKey(key);
-    window.setTimeout(() => setCopiedKey(null), 1500);
+    try {
+      await navigator.clipboard.writeText(value);
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+      }
+      setCopiedKey(key);
+      copiedTimerRef.current = window.setTimeout(() => {
+        setCopiedKey((cur) => (cur === key ? null : cur));
+        copiedTimerRef.current = null;
+      }, 1500);
+    } catch (e) {
+      setMsg(t("settings.msgCopyFailed", { err: String(e) }));
+    }
   };
 
   const applyReceiveRoot = async (target: string) => {
@@ -81,13 +126,17 @@ export function SettingsDrawer({ status, audits, onClose, onRefresh }: SettingsD
   };
 
   const saveWhitelist = async () => {
-    const dirs = whitelistText
-      .split(/\r?\n/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-    await api.setWhitelist(dirs);
-    setMsg(t("settings.msgWhitelistSaved", { count: dirs.length }));
-    onRefresh();
+    try {
+      const dirs = whitelistText
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      await api.setWhitelist(dirs);
+      setMsg(t("settings.msgWhitelistSaved", { count: dirs.length }));
+      onRefresh();
+    } catch (e) {
+      setMsg(t("settings.msgActionFailed", { err: String(e) }));
+    }
   };
 
   const usedRatio =
@@ -102,7 +151,7 @@ export function SettingsDrawer({ status, audits, onClose, onRefresh }: SettingsD
       : 0;
 
   return (
-    <div className="flex h-full flex-col bg-[var(--bg-canvas)]">
+    <div className="pl-drawer-enter flex h-full flex-col bg-[var(--bg-canvas)]">
       <div
         data-tauri-drag-region
         className="flex items-center justify-between border-b border-[var(--border)] bg-[var(--bg-surface)] px-4 py-3"
@@ -120,14 +169,14 @@ export function SettingsDrawer({ status, audits, onClose, onRefresh }: SettingsD
           </span>
           <button
             title={t("common.minimize")}
-            onClick={() => getCurrentWindow().minimize()}
+            onClick={() => getCurrentWindow().minimize().catch(() => {})}
             className="flex h-7 w-7 items-center justify-center rounded-[7px] text-[var(--ink-tertiary)] hover:bg-[var(--bg-tint)] hover:text-[var(--ink-primary)]"
           >
             <Minus size={14} strokeWidth={1.6} />
           </button>
           <button
             title={t("common.hideToTray")}
-            onClick={() => api.hideWindow()}
+            onClick={() => api.hideWindow().catch(() => {})}
             className="flex h-7 w-7 items-center justify-center rounded-[7px] text-[var(--ink-tertiary)] hover:bg-[var(--bg-tint)] hover:text-[var(--ink-primary)]"
           >
             <X size={14} strokeWidth={1.6} />
@@ -137,7 +186,7 @@ export function SettingsDrawer({ status, audits, onClose, onRefresh }: SettingsD
 
       <div className="scroll-area flex-1 space-y-3 p-4">
         {msg && (
-          <div className="rounded-[10px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-2 text-[12px] text-[var(--ink-primary)]">
+          <div className="pl-panel-enter rounded-[10px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-2 text-[12px] text-[var(--ink-primary)]">
             {msg}
           </div>
         )}
@@ -156,8 +205,14 @@ export function SettingsDrawer({ status, audits, onClose, onRefresh }: SettingsD
             </span>
           </div>
           {status.storage_error && (
-            <div className="mt-2 rounded-[8px] border border-[var(--led-error)] px-2.5 py-1.5 text-[11.5px] text-[var(--led-error)]">
-              {status.storage_error}
+            <div className="mt-2 flex items-start justify-between gap-2 rounded-[8px] border border-[var(--led-error)] px-2.5 py-1.5 text-[11.5px] text-[var(--led-error)]">
+              <span data-selectable className="break-words">{status.storage_error}</span>
+              <button
+                onClick={() => applyReceiveRoot(status.receive_root)}
+                className="shrink-0 rounded-[6px] border border-[var(--led-error)] px-2 py-0.5 text-[10.5px] font-medium hover:bg-[var(--led-error-soft)]"
+              >
+                {t("settings.retryRoot")}
+              </button>
             </div>
           )}
           {status.alternate_drive_root && (
@@ -200,7 +255,11 @@ export function SettingsDrawer({ status, audits, onClose, onRefresh }: SettingsD
               {t("common.select")}
             </button>
             <button
-              onClick={() => api.openPath(status.receive_root)}
+              onClick={() => {
+                api.openPath(status.receive_root).catch((e) =>
+                  setMsg(t("settings.msgActionFailed", { err: String(e) }))
+                );
+              }}
               title={t("settings.openReceiveDirTitle")}
               className="flex w-8 shrink-0 items-center justify-center rounded-[8px] border border-[var(--border)] bg-[var(--bg-canvas)] text-[var(--ink-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--ink-primary)]"
             >
@@ -209,7 +268,7 @@ export function SettingsDrawer({ status, audits, onClose, onRefresh }: SettingsD
           </div>
           <div className="mt-2.5 h-[3px] w-full overflow-hidden rounded-full bg-[var(--bg-tint)]">
             <div
-              className="h-full"
+              className="h-full transition-[width] duration-300 ease-out"
               style={{ width: `${usedRatio}%`, background: "var(--ink-primary)" }}
             />
           </div>
@@ -217,14 +276,18 @@ export function SettingsDrawer({ status, audits, onClose, onRefresh }: SettingsD
             <span className="mono">{t("settings.watermark", { size: formatBytes(status.watermark_bytes) })}</span>
             <button
               onClick={async () => {
-                const r = await api.cleanupOrphans();
-                setMsg(
-                  t("settings.msgCleaned", {
-                    count: r.removed_files,
-                    size: formatBytes(r.freed_bytes),
-                  })
-                );
-                onRefresh();
+                try {
+                  const r = await api.cleanupOrphans();
+                  setMsg(
+                    t("settings.msgCleaned", {
+                      count: r.removed_files,
+                      size: formatBytes(r.freed_bytes),
+                    })
+                  );
+                  onRefresh();
+                } catch (e) {
+                  setMsg(t("settings.msgActionFailed", { err: String(e) }));
+                }
               }}
               className="mono flex items-center gap-1 text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
             >
@@ -256,8 +319,12 @@ export function SettingsDrawer({ status, audits, onClose, onRefresh }: SettingsD
           <div className="mt-2 flex gap-1.5">
             <button
               onClick={async () => {
-                const snippet = await api.copyBridgeConfig();
-                await copyText("bridge", snippet);
+                try {
+                  const snippet = await api.copyBridgeConfig();
+                  await copyText("bridge", snippet);
+                } catch (e) {
+                  setMsg(t("settings.msgActionFailed", { err: String(e) }));
+                }
               }}
               className="flex items-center gap-1 rounded-[8px] border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2.5 py-1 text-[11.5px] text-[var(--ink-primary)] hover:bg-[var(--bg-tint)]"
             >
@@ -266,13 +333,37 @@ export function SettingsDrawer({ status, audits, onClose, onRefresh }: SettingsD
             </button>
             <button
               onClick={async () => {
-                await api.clearHistory();
-                setMsg(t("settings.msgHistoryCleared"));
-                onRefresh();
+                if (!confirmClear) {
+                  setConfirmClear(true);
+                  if (confirmClearTimerRef.current !== null) {
+                    window.clearTimeout(confirmClearTimerRef.current);
+                  }
+                  confirmClearTimerRef.current = window.setTimeout(() => {
+                    setConfirmClear(false);
+                    confirmClearTimerRef.current = null;
+                  }, 3000);
+                  return;
+                }
+                if (confirmClearTimerRef.current !== null) {
+                  window.clearTimeout(confirmClearTimerRef.current);
+                  confirmClearTimerRef.current = null;
+                }
+                setConfirmClear(false);
+                try {
+                  await api.clearHistory();
+                  setMsg(t("settings.msgHistoryCleared"));
+                  onRefresh();
+                } catch (e) {
+                  setMsg(t("settings.msgActionFailed", { err: String(e) }));
+                }
               }}
-              className="rounded-[8px] border border-[var(--border)] px-2.5 py-1 text-[11.5px] text-[var(--ink-secondary)] hover:bg-[var(--bg-tint)]"
+              className="rounded-[8px] border border-[var(--border)] px-2.5 py-1 text-[11.5px] hover:bg-[var(--bg-tint)]"
+              style={{
+                color: confirmClear ? "var(--led-error)" : "var(--ink-secondary)",
+                borderColor: confirmClear ? "var(--led-error)" : undefined,
+              }}
             >
-              {t("settings.clearHistory")}
+              {confirmClear ? t("settings.confirmClearHistory") : t("settings.clearHistory")}
             </button>
           </div>
           <div className="mt-3 flex items-center justify-between gap-2">
@@ -304,6 +395,83 @@ export function SettingsDrawer({ status, audits, onClose, onRefresh }: SettingsD
         </section>
 
         <div className="px-1 pt-1 text-[11.5px] font-medium text-[var(--ink-secondary)]">
+          {t("settings.sectionUpdates")}
+        </div>
+        <section className="overflow-hidden rounded-[12px] border border-[var(--border)] bg-[var(--bg-surface)]">
+          <div className="flex items-center justify-between gap-2 border-b border-[var(--border)] px-3.5 py-2.5">
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 text-[12.5px] text-[var(--ink-primary)]">
+                <span>{t("settings.currentVersion")}</span>
+                <span className="mono rounded-[5px] bg-[var(--bg-tint)] px-1.5 py-0.5 text-[10.5px] text-[var(--ink-secondary)]">
+                  v{status.app_version}
+                </span>
+              </div>
+              {(updateMsg || status.ignored_version) && (
+                <div className="mt-1 flex items-center gap-2 text-[10.5px] text-[var(--ink-tertiary)]">
+                  {updateMsg && <span className="truncate">{updateMsg}</span>}
+                  {status.ignored_version && (
+                    <span className="mono inline-flex items-center gap-1">
+                      {t("settings.ignoredLabel", { ver: status.ignored_version })}
+                      <button
+                        onClick={async () => {
+                          try {
+                            await api.resetIgnoredUpdate();
+                            setUpdateMsg(t("settings.ignoredResetDone"));
+                            onRefresh();
+                          } catch (e) {
+                            setUpdateMsg(t("settings.updateCheckFailed", { err: String(e) }));
+                          }
+                        }}
+                        className="underline hover:text-[var(--ink-primary)]"
+                      >
+                        {t("settings.resetIgnored")}
+                      </button>
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
+            <button
+              disabled={checkingUpdate}
+              onClick={async () => {
+                setCheckingUpdate(true);
+                setUpdateMsg(null);
+                try {
+                  const found = await api.checkForUpdates(true);
+                  if (found) {
+                    setUpdateMsg(t("settings.updateFound", { ver: found.version }));
+                    onUpdateFound(found);
+                  } else {
+                    setUpdateMsg(t("settings.upToDate", { ver: status.app_version }));
+                  }
+                } catch (e) {
+                  setUpdateMsg(t("settings.updateCheckFailed", { err: String(e) }));
+                } finally {
+                  setCheckingUpdate(false);
+                }
+              }}
+              className="pl-press flex shrink-0 items-center gap-1 rounded-[7px] border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-tint)] disabled:opacity-55"
+            >
+              <RefreshCw size={12} strokeWidth={1.7} className={checkingUpdate ? "animate-spin" : ""} />
+              {checkingUpdate ? t("settings.checkingUpdates") : t("settings.checkUpdates")}
+            </button>
+          </div>
+          <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
+            <div className="min-w-0">
+              <div className="text-[12.5px] text-[var(--ink-primary)]">{t("settings.getAndroidBtn")}</div>
+              <div className="text-[10.5px] text-[var(--ink-tertiary)]">{t("settings.getAndroidHint")}</div>
+            </div>
+            <button
+              onClick={onOpenGetAndroid}
+              className="pl-press flex shrink-0 items-center gap-1 rounded-[7px] border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-tint)]"
+            >
+              <Smartphone size={12.5} strokeWidth={1.6} />
+              {t("common.select")}
+            </button>
+          </div>
+        </section>
+
+        <div className="px-1 pt-1 text-[11.5px] font-medium text-[var(--ink-secondary)]">
           {t("settings.sectionSystem")}
         </div>
         <section className="overflow-hidden rounded-[12px] border border-[var(--border)] bg-[var(--bg-surface)]">
@@ -321,7 +489,7 @@ export function SettingsDrawer({ status, audits, onClose, onRefresh }: SettingsD
               ))}
             </select>
           </div>
-          <div className="flex items-center justify-between border-b border-[var(--border)] px-3.5 py-2.5 text-[12.5px]">
+          <label className="flex cursor-pointer items-center justify-between border-b border-[var(--border)] px-3.5 py-2.5 text-[12.5px]">
             <div>
               <div className="text-[var(--ink-primary)]">{t("settings.contextMenu")}</div>
               <div className="text-[10.5px] text-[var(--ink-tertiary)]">
@@ -333,34 +501,47 @@ export function SettingsDrawer({ status, audits, onClose, onRefresh }: SettingsD
               style={{ accentColor: "var(--accent)" }}
               checked={status.context_menu_enabled}
               onChange={async (e) => {
-                await api.setContextMenu(e.target.checked);
-                onRefresh();
+                try {
+                  await api.setContextMenu(e.target.checked);
+                  onRefresh();
+                } catch (err) {
+                  setMsg(t("settings.msgActionFailed", { err: String(err) }));
+                }
               }}
             />
-          </div>
-          <div className="flex items-center justify-between border-b border-[var(--border)] px-3.5 py-2.5 text-[12.5px]">
+          </label>
+          <label className="flex cursor-pointer items-center justify-between border-b border-[var(--border)] px-3.5 py-2.5 text-[12.5px]">
             <span className="text-[var(--ink-primary)]">{t("settings.autoStart")}</span>
             <input
               type="checkbox"
               style={{ accentColor: "var(--accent)" }}
               checked={status.auto_start_enabled}
               onChange={async (e) => {
-                await api.setAutoStart(e.target.checked);
-                onRefresh();
+                try {
+                  await api.setAutoStart(e.target.checked);
+                  onRefresh();
+                } catch (err) {
+                  setMsg(t("settings.msgActionFailed", { err: String(err) }));
+                }
               }}
             />
-          </div>
-          <div className="flex items-center justify-between border-b border-[var(--border)] px-3.5 py-2.5 text-[12.5px]">
-            <span className="text-[var(--ink-primary)]">{t("settings.stealthMode")}</span>
-            <input
-              type="checkbox"
-              style={{ accentColor: "var(--accent)" }}
-              checked={status.stealth_mode}
-              onChange={async (e) => {
-                await api.setStealthMode(e.target.checked);
-                onRefresh();
+          </label>
+          <div className="flex items-center justify-between gap-3 border-b border-[var(--border)] px-3.5 py-2.5 text-[12.5px]">
+            <div className="min-w-0">
+              <div className="text-[var(--ink-primary)]">{t("settings.stealthMode")}</div>
+              <div className="text-[10.5px] text-[var(--ink-tertiary)]">
+                {t("settings.stealthModeHint")}
+              </div>
+            </div>
+            <span
+              className="mono shrink-0 rounded-[6px] px-2 py-0.5 text-[10px] font-medium"
+              style={{
+                background: "var(--led-online-soft)",
+                color: "var(--led-online)",
               }}
-            />
+            >
+              {t("settings.stealthModeAlwaysOn")}
+            </span>
           </div>
           <div className="px-3.5 py-2.5">
             <button

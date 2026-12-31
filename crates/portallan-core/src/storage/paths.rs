@@ -68,10 +68,43 @@ fn windows_downloads_dir() -> Result<PathBuf, StorageError> {
     Ok(path)
 }
 
+/// Returns true if `meta` describes a symlink, NTFS junction, or other reparse point.
+pub fn is_reparse_or_symlink(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Checks `symlink_metadata(path)` without following links and rejects symlinks,
+/// NTFS junctions, and reparse points with `StorageError::SymlinkDetected`.
+/// Returns `Ok(())` if `path` does not exist yet.
+pub fn ensure_not_reparse_or_symlink(path: &Path) -> Result<(), StorageError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if is_reparse_or_symlink(&meta) => {
+            Err(StorageError::SymlinkDetected(path.display().to_string()))
+        }
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(StorageError::Io(e)),
+    }
+}
+
 /// Strictly validates a configured `receive_root`.
 /// If a custom external drive or directory is offline/unwritable, returns an error
 /// and NEVER silently falls back to `C:\`.
+/// Rejects symlinks, NTFS junctions, and reparse points at `receive_root`, `agent-inbox`,
+/// and `.portallan-tmp` before creating directories or touching files.
 pub fn validate_receive_root(path: &Path) -> Result<(), StorageError> {
+    ensure_not_reparse_or_symlink(path)?;
     std::fs::create_dir_all(path).map_err(|e| {
         StorageError::Unavailable(format!(
             "receive directory unavailable ({}): {e}",
@@ -79,6 +112,7 @@ pub fn validate_receive_root(path: &Path) -> Result<(), StorageError> {
         ))
     })?;
     let inbox = path.join("agent-inbox");
+    ensure_not_reparse_or_symlink(&inbox)?;
     std::fs::create_dir_all(&inbox).map_err(|e| {
         StorageError::Unavailable(format!(
             "agent-inbox unavailable ({}): {e}",
@@ -86,20 +120,34 @@ pub fn validate_receive_root(path: &Path) -> Result<(), StorageError> {
         ))
     })?;
     let tmp = path.join(".portallan-tmp");
+    ensure_not_reparse_or_symlink(&tmp)?;
     std::fs::create_dir_all(&tmp).map_err(|e| {
         StorageError::Unavailable(format!(
             "temp staging dir unavailable ({}): {e}",
             tmp.display()
         ))
     })?;
-    // Verify writability with a short-lived probe file.
+    // Verify writability with a short-lived probe file using create_new so symlinks are never followed.
     let probe = tmp.join(format!(".write-probe-{}", uuid::Uuid::new_v4()));
-    std::fs::write(&probe, b"ok").map_err(|e| {
-        StorageError::Unavailable(format!(
-            "receive directory not writable ({}): {e}",
-            path.display()
-        ))
-    })?;
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe)
+            .map_err(|e| {
+                StorageError::Unavailable(format!(
+                    "receive directory not writable ({}): {e}",
+                    path.display()
+                ))
+            })?;
+        f.write_all(b"ok").map_err(|e| {
+            StorageError::Unavailable(format!(
+                "receive directory not writable ({}): {e}",
+                path.display()
+            ))
+        })?;
+    }
     let _ = std::fs::remove_file(&probe);
     Ok(())
 }

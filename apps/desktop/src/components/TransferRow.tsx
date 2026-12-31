@@ -11,17 +11,20 @@ interface TransferRowProps {
 
 export function TransferRow({ row, onOpen, onCancel }: TransferRowProps) {
   const { t } = useI18n();
+  const isActive = row.status === "in_progress" || row.status === "cancelling";
   const pct =
     row.status === "completed"
       ? 100
-      : row.bytes_total && row.bytes_total > 0
+      : row.bytes_total !== null && row.bytes_total > 0
         ? Math.min(100, (row.bytes_done / row.bytes_total) * 100)
-        : row.status === "in_progress"
-          ? 35
-          : 0;
+        : row.bytes_total === 0
+          ? 0
+          : isActive
+            ? 35
+            : 0;
 
   const barColor =
-    row.status === "failed" || row.status === "cancelled"
+    row.status === "failed" || row.status === "cancelled" || row.status === "cancelling"
       ? "var(--led-error)"
       : row.source === "mcp"
         ? "var(--led-mcp)"
@@ -31,17 +34,19 @@ export function TransferRow({ row, onOpen, onCancel }: TransferRowProps) {
   const statusLabel =
     row.status === "completed"
       ? t("transfer.delivered")
-      : row.status === "cancelled"
-        ? t("transfer.cancelled")
-        : row.status === "failed"
-          ? t("transfer.failed")
-          : null;
+      : row.status === "cancelling"
+        ? t("transfer.cancelling")
+        : row.status === "cancelled"
+          ? t("transfer.cancelled")
+          : row.status === "failed"
+            ? t("transfer.failed")
+            : null;
 
   return (
     <div className="relative overflow-hidden rounded-[12px] border border-[var(--border)] bg-[var(--bg-surface)] px-3.5 py-2.5">
-      {row.status === "in_progress" && (
+      {isActive && (
         <div
-          className="pointer-events-none absolute inset-y-0 left-0 transition-[width] duration-150"
+          className="pointer-events-none absolute inset-y-0 left-0 transition-[width] duration-200 ease-out"
           style={{ width: `${pct}%`, background: "var(--bg-progress)" }}
         />
       )}
@@ -66,20 +71,20 @@ export function TransferRow({ row, onOpen, onCancel }: TransferRowProps) {
                 {row.file_name}
               </span>
               {row.destination === "agent_inbox" && (
-                <span className="mono rounded-[4px] border border-[var(--border)] bg-[var(--bg-canvas)] px-1 text-[9.5px] text-[var(--ink-secondary)]">
+                <span className="mono shrink-0 rounded-[4px] border border-[var(--border)] bg-[var(--bg-canvas)] px-1 text-[9.5px] text-[var(--ink-secondary)]">
                   inbox
                 </span>
               )}
             </div>
-            <div className="mono flex items-center gap-1.5 text-[10.5px] text-[var(--ink-tertiary)]">
-              <span>{row.peer_alias}</span>
+            <div className="mono flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[10.5px] text-[var(--ink-tertiary)]">
+              <span className="truncate">{row.peer_alias}</span>
               <span>·</span>
               <span>
                 {row.bytes_total !== null
                   ? `${formatBytes(row.bytes_done)} / ${formatBytes(row.bytes_total)}`
                   : formatBytes(row.bytes_done)}
               </span>
-              {row.status === "in_progress" ? (
+              {isActive ? (
                 <>
                   <span>·</span>
                   <span className="text-[var(--ink-secondary)]">{formatSpeed(row.speed_bps)}</span>
@@ -92,6 +97,15 @@ export function TransferRow({ row, onOpen, onCancel }: TransferRowProps) {
                 </>
               )}
             </div>
+            {row.error && !isActive && (
+              <div
+                data-selectable
+                className="mono mt-0.5 break-words text-[10px]"
+                style={{ color: "var(--led-error)" }}
+              >
+                {row.error}
+              </div>
+            )}
           </div>
         </div>
 
@@ -99,6 +113,7 @@ export function TransferRow({ row, onOpen, onCancel }: TransferRowProps) {
           {row.status === "in_progress" && onCancel && row.direction === "send" && (
             <button
               title={t("transfer.cancelTitle")}
+              aria-label={t("transfer.cancelTitle")}
               onClick={() => onCancel(row.id)}
               className="rounded-[7px] p-1 text-[var(--ink-tertiary)] hover:bg-[var(--bg-tint)] hover:text-[var(--ink-primary)]"
             >
@@ -119,6 +134,7 @@ export function TransferRow({ row, onOpen, onCancel }: TransferRowProps) {
           {row.final_path && ok && (
             <button
               title={t("transfer.openFileTitle")}
+              aria-label={t("transfer.openFileTitle")}
               onClick={() => onOpen(row.final_path!)}
               className="rounded-[7px] p-1 text-[var(--ink-tertiary)] hover:bg-[var(--bg-tint)] hover:text-[var(--ink-primary)]"
             >
@@ -128,9 +144,9 @@ export function TransferRow({ row, onOpen, onCancel }: TransferRowProps) {
         </div>
       </div>
 
-      {row.status === "in_progress" && (
+      {isActive && (
         <div
-          className="absolute bottom-0 left-0 h-[2px] transition-[width] duration-150"
+          className="absolute bottom-0 left-0 h-[2px] transition-[width] duration-200 ease-out"
           style={{ width: `${pct}%`, background: barColor }}
         />
       )}

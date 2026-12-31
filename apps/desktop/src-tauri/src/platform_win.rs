@@ -1,30 +1,87 @@
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+const MAX_CLIPBOARD_U16: usize = 2 * 1024 * 1024; // 4 MiB UTF-16 safety cap
+static DIALOG_OPEN: AtomicBool = AtomicBool::new(false);
+
+struct DialogGuard;
+
+impl DialogGuard {
+    fn try_acquire() -> Option<Self> {
+        DIALOG_OPEN
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for DialogGuard {
+    fn drop(&mut self) {
+        DIALOG_OPEN.store(false, Ordering::SeqCst);
+    }
+}
+
+pub fn normalize_locale(raw: &str) -> &'static str {
+    crate::i18n::DesktopLocale::from_raw(raw).code()
+}
+
+pub fn context_menu_verb(locale: &str) -> &'static str {
+    crate::i18n::context_menu_verb(locale)
+}
+
+pub fn format_shell_command(exe_path: &str, is_dir: bool) -> String {
+    let safe_exe = exe_path.trim_end_matches('\\').replace('"', "");
+    if is_dir {
+        // Append `\.` so a trailing backslash (e.g. `D:\`) cannot escape the closing quote.
+        format!("\"{safe_exe}\" --send \"%1\\.\"")
+    } else {
+        format!("\"{safe_exe}\" --send \"%1\"")
+    }
+}
+
+#[cfg(windows)]
+unsafe fn open_clipboard_with_retry() -> bool {
+    use windows_sys::Win32::System::DataExchange::OpenClipboard;
+    for attempt in 0..8 {
+        if OpenClipboard(std::ptr::null_mut()) != 0 {
+            return true;
+        }
+        if attempt < 7 {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+    }
+    false
+}
 
 /// Reads plain UTF-16 text from the Windows clipboard (`CF_UNICODETEXT`).
 #[cfg(windows)]
 pub fn read_clipboard_text() -> Result<String, String> {
-    use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, GetClipboardData, OpenClipboard,
-    };
-    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    use windows_sys::Win32::System::DataExchange::{CloseClipboard, GetClipboardData};
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 
     const CF_UNICODETEXT: u32 = 13;
     unsafe {
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
-            return Err("无法打开剪贴板".into());
+        if !open_clipboard_with_retry() {
+            return Err("Failed to open clipboard".into());
         }
         let handle = GetClipboardData(CF_UNICODETEXT);
         if handle.is_null() {
             CloseClipboard();
-            return Err("剪贴板中没有文本".into());
+            return Err("Clipboard does not contain text".into());
         }
+        let byte_size = GlobalSize(handle);
+        if byte_size < 2 {
+            CloseClipboard();
+            return Ok(String::new());
+        }
+        let max_u16 = (byte_size / std::mem::size_of::<u16>()).min(MAX_CLIPBOARD_U16);
         let ptr = GlobalLock(handle) as *const u16;
         if ptr.is_null() {
             CloseClipboard();
-            return Err("锁定剪贴板内存失败".into());
+            return Err("Failed to lock clipboard memory".into());
         }
         let mut len = 0usize;
-        while *ptr.add(len) != 0 {
+        while len < max_u16 && *ptr.add(len) != 0 {
             len += 1;
         }
         let slice = std::slice::from_raw_parts(ptr, len);
@@ -39,32 +96,48 @@ pub fn read_clipboard_text() -> Result<String, String> {
 #[cfg(windows)]
 pub fn write_clipboard_text(text: &str) -> Result<(), String> {
     use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+        CloseClipboard, EmptyClipboard, SetClipboardData,
     };
-    use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    use windows_sys::Win32::Foundation::GlobalFree;
+    use windows_sys::Win32::System::Memory::{
+        GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
+    };
 
     const CF_UNICODETEXT: u32 = 13;
     let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-    let bytes = wide.len() * std::mem::size_of::<u16>();
+    let bytes = wide
+        .len()
+        .checked_mul(std::mem::size_of::<u16>())
+        .ok_or_else(|| "Clipboard text is too large".to_string())?;
 
     unsafe {
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
-            return Err("无法打开剪贴板".into());
+        if !open_clipboard_with_retry() {
+            return Err("Failed to open clipboard".into());
         }
-        EmptyClipboard();
+        if EmptyClipboard() == 0 {
+            CloseClipboard();
+            return Err("Failed to clear clipboard".into());
+        }
         let mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
         if mem.is_null() {
             CloseClipboard();
-            return Err("分配剪贴板内存失败".into());
+            return Err("Failed to allocate clipboard memory".into());
         }
         let dst = GlobalLock(mem) as *mut u16;
         if dst.is_null() {
+            GlobalFree(mem);
             CloseClipboard();
-            return Err("锁定剪贴板内存失败".into());
+            return Err("Failed to lock clipboard memory".into());
         }
         std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
         GlobalUnlock(mem);
-        SetClipboardData(CF_UNICODETEXT, mem);
+        let res = SetClipboardData(CF_UNICODETEXT, mem);
+        if res.is_null() {
+            // Ownership stays with caller when SetClipboardData fails.
+            GlobalFree(mem);
+            CloseClipboard();
+            return Err("Failed to write clipboard data".into());
+        }
         CloseClipboard();
     }
     Ok(())
@@ -191,7 +264,12 @@ fn reg_set_sz(hkey: windows_sys::Win32::System::Registry::HKEY, name: Option<&st
 }
 
 #[cfg(windows)]
-fn register_shell_verb(base_key: &str, exe_path: &str) -> Result<(), String> {
+fn register_shell_verb(
+    base_key: &str,
+    exe_path: &str,
+    is_dir: bool,
+    verb: &str,
+) -> Result<(), String> {
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegCreateKeyExW, HKEY_CURRENT_USER, KEY_WRITE, REG_OPTION_NON_VOLATILE,
     };
@@ -215,8 +293,8 @@ fn register_shell_verb(base_key: &str, exe_path: &str) -> Result<(), String> {
         return Err(format!("RegCreateKeyExW({base_key}) failed: {rc}"));
     }
     let res: Result<(), String> = (|| {
-        reg_set_sz(hkey, None, "通过 PortalLAN 发送")?;
-        reg_set_sz(hkey, Some("MUIVerb"), "通过 PortalLAN 发送")?;
+        reg_set_sz(hkey, None, verb)?;
+        reg_set_sz(hkey, Some("MUIVerb"), verb)?;
         reg_set_sz(hkey, Some("Icon"), &format!("\"{exe_path}\",0"))?;
         reg_set_sz(hkey, Some("MultiSelectModel"), "Player")?;
         Ok(())
@@ -243,39 +321,53 @@ fn register_shell_verb(base_key: &str, exe_path: &str) -> Result<(), String> {
     if rc2 != 0 {
         return Err(format!("RegCreateKeyExW({cmd_key}) failed: {rc2}"));
     }
-    let res2 = reg_set_sz(hcmd, None, &format!("\"{exe_path}\" --send \"%1\""));
+    let res2 = reg_set_sz(hcmd, None, &format_shell_command(exe_path, is_dir));
     unsafe { RegCloseKey(hcmd) };
     res2
 }
 
 #[cfg(windows)]
-pub fn is_context_menu_enabled() -> bool {
-    use windows_sys::Win32::System::Registry::{RegCloseKey, RegOpenKeyExW, HKEY_CURRENT_USER, KEY_READ};
-    let sub = to_wide(CTX_FILE_KEY);
-    let mut hkey = std::ptr::null_mut();
-    let rc = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_READ, &mut hkey) };
-    if rc == 0 {
-        unsafe { RegCloseKey(hkey) };
-        true
-    } else {
-        false
+pub fn refresh_auto_start_if_enabled() {
+    if is_auto_start_enabled() {
+        let _ = set_auto_start_enabled(true);
     }
 }
 
+#[cfg(not(windows))]
+pub fn refresh_auto_start_if_enabled() {}
+
 #[cfg(windows)]
-pub fn set_context_menu_enabled(enabled: bool) -> Result<bool, String> {
+pub fn is_context_menu_enabled() -> bool {
+    use windows_sys::Win32::System::Registry::{RegCloseKey, RegOpenKeyExW, HKEY_CURRENT_USER, KEY_READ};
+    for key in [CTX_FILE_KEY, CTX_DIR_KEY] {
+        let sub = to_wide(key);
+        let mut hkey = std::ptr::null_mut();
+        let rc = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_READ, &mut hkey) };
+        if rc != 0 {
+            return false;
+        }
+        unsafe { RegCloseKey(hkey) };
+    }
+    true
+}
+
+#[cfg(windows)]
+pub fn set_context_menu_enabled(enabled: bool, locale: &str) -> Result<bool, String> {
     use windows_sys::Win32::System::Registry::{RegDeleteTreeW, HKEY_CURRENT_USER};
+    const ERROR_FILE_NOT_FOUND: u32 = 2;
     if enabled {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let exe_str = exe.display().to_string();
-        register_shell_verb(CTX_FILE_KEY, &exe_str)?;
-        register_shell_verb(CTX_DIR_KEY, &exe_str)?;
+        let verb = context_menu_verb(locale);
+        register_shell_verb(CTX_FILE_KEY, &exe_str, false, verb)?;
+        register_shell_verb(CTX_DIR_KEY, &exe_str, true, verb)?;
         Ok(true)
     } else {
         for key in [CTX_FILE_KEY, CTX_DIR_KEY] {
             let sub = to_wide(key);
-            unsafe {
-                let _ = RegDeleteTreeW(HKEY_CURRENT_USER, sub.as_ptr());
+            let rc = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, sub.as_ptr()) };
+            if rc != 0 && rc != ERROR_FILE_NOT_FOUND {
+                return Err(format!("RegDeleteTreeW({key}) failed: {rc}"));
             }
         }
         Ok(false)
@@ -288,66 +380,272 @@ pub fn is_context_menu_enabled() -> bool {
 }
 
 #[cfg(not(windows))]
-pub fn set_context_menu_enabled(_enabled: bool) -> Result<bool, String> {
+pub fn set_context_menu_enabled(_enabled: bool, _locale: &str) -> Result<bool, String> {
     Ok(false)
 }
 
-// ---------- Native Win32 Multi-File & Folder Pickers ----------
+// ---------- Native Win32 Multi-File & Folder Pickers (dedicated STA thread) ----------
 
 #[cfg(windows)]
-pub fn pick_files_dialog(owner_hwnd: Option<isize>) -> Result<Vec<String>, String> {
-    use windows_sys::Win32::UI::Controls::Dialogs::{
-        GetOpenFileNameW, OPENFILENAMEW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST,
-        OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST,
+const HR_ERROR_CANCELLED: i32 = 0x8007_04C7u32 as i32;
+
+#[cfg(windows)]
+fn run_on_sta_thread<T, F>(f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    std::thread::spawn(move || {
+        use windows_sys::Win32::System::Com::{
+            CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
+        };
+        let com_rc = unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
+        if com_rc < 0 {
+            return Err(format!("COM STA init failed: 0x{:08X}", com_rc as u32));
+        }
+        let res = f();
+        unsafe { CoUninitialize() };
+        res
+    })
+    .join()
+    .map_err(|_| "File dialog thread exited unexpectedly".to_string())?
+}
+
+#[cfg(windows)]
+fn pick_files_modern(owner_hwnd: Option<isize>, title: &str) -> Result<Result<Vec<String>, String>, ()> {
+    use core::ffi::c_void;
+    use windows_sys::core::{GUID, HRESULT};
+    use windows_sys::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
+    use windows_sys::Win32::UI::Shell::{
+        FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR,
+        FOS_PATHMUSTEXIST, SIGDN_FILESYSPATH,
     };
 
-    // 64 KiB wide buffer accommodates hundreds of multi-selected paths.
-    let mut buf = vec![0u16; 65536];
-    let filter = to_wide("所有文件 (*.*)\0*.*\0");
-    let title = to_wide("选择要发送的文件");
+    const CLSID_FILE_OPEN_DIALOG: GUID = GUID {
+        data1: 0xdc1c5a9c,
+        data2: 0xe88a,
+        data3: 0x4dde,
+        data4: [0xa5, 0xa1, 0x60, 0xf8, 0x2a, 0x20, 0xae, 0xf7],
+    };
+    const IID_IFILE_OPEN_DIALOG: GUID = GUID {
+        data1: 0xd57c7288,
+        data2: 0xd4ad,
+        data3: 0x4768,
+        data4: [0xbe, 0x02, 0x9d, 0x96, 0x95, 0x32, 0xd9, 0x60],
+    };
 
-    let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
-    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
-    ofn.hwndOwner = owner_hwnd.unwrap_or(0) as *mut _;
-    ofn.lpstrFilter = filter.as_ptr();
-    ofn.nFilterIndex = 1;
-    ofn.lpstrFile = buf.as_mut_ptr();
-    ofn.nMaxFile = buf.len() as u32;
-    ofn.lpstrTitle = title.as_ptr();
-    ofn.Flags = OFN_EXPLORER | OFN_ALLOWMULTISELECT | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-
-    let ok = unsafe { GetOpenFileNameW(&mut ofn) };
-    if ok == 0 {
-        return Ok(Vec::new());
+    #[repr(C)]
+    struct ComObj {
+        vtbl: *const *const c_void,
     }
 
-    // Parse `\0`-delimited segments terminated by `\0\0`.
-    let mut parts = Vec::new();
-    let mut start = 0usize;
-    while start < buf.len() && buf[start] != 0 {
-        let mut end = start;
-        while end < buf.len() && buf[end] != 0 {
-            end += 1;
+    type ReleaseFn = unsafe extern "system" fn(*mut c_void) -> u32;
+    type ShowFn = unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT;
+    type SetOptionsFn = unsafe extern "system" fn(*mut c_void, u32) -> HRESULT;
+    type GetOptionsFn = unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT;
+    type SetTitleFn = unsafe extern "system" fn(*mut c_void, *const u16) -> HRESULT;
+    type GetResultsFn = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT;
+    type GetCountFn = unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT;
+    type GetItemAtFn = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> HRESULT;
+    type GetDisplayNameFn = unsafe extern "system" fn(*mut c_void, i32, *mut *mut u16) -> HRESULT;
+
+    unsafe {
+        let mut dlg_raw: *mut c_void = std::ptr::null_mut();
+        let hr = CoCreateInstance(
+            &CLSID_FILE_OPEN_DIALOG,
+            std::ptr::null_mut(),
+            CLSCTX_INPROC_SERVER,
+            &IID_IFILE_OPEN_DIALOG,
+            &mut dlg_raw,
+        );
+        if hr < 0 || dlg_raw.is_null() {
+            return Err(());
         }
-        parts.push(String::from_utf16_lossy(&buf[start..end]));
-        start = end + 1;
-    }
 
-    if parts.is_empty() {
-        Ok(Vec::new())
-    } else if parts.len() == 1 {
-        Ok(parts)
-    } else {
-        let dir = Path::new(&parts[0]);
-        Ok(parts[1..]
-            .iter()
-            .map(|name| dir.join(name).display().to_string())
-            .collect())
+        let vtbl = (*(dlg_raw as *const ComObj)).vtbl;
+        let release: ReleaseFn = std::mem::transmute(*vtbl.add(2));
+        let show: ShowFn = std::mem::transmute(*vtbl.add(3));
+        let set_options: SetOptionsFn = std::mem::transmute(*vtbl.add(9));
+        let get_options: GetOptionsFn = std::mem::transmute(*vtbl.add(10));
+        let set_title: SetTitleFn = std::mem::transmute(*vtbl.add(17));
+        let get_results: GetResultsFn = std::mem::transmute(*vtbl.add(27));
+
+        let mut opts: u32 = 0;
+        let opt_hr = get_options(dlg_raw, &mut opts);
+        if opt_hr < 0 {
+            release(dlg_raw);
+            return Ok(Err(format!("GetOptions failed: 0x{:08X}", opt_hr as u32)));
+        }
+        let set_hr = set_options(
+            dlg_raw,
+            opts | FOS_ALLOWMULTISELECT
+                | FOS_FORCEFILESYSTEM
+                | FOS_NOCHANGEDIR
+                | FOS_FILEMUSTEXIST
+                | FOS_PATHMUSTEXIST,
+        );
+        if set_hr < 0 {
+            release(dlg_raw);
+            return Ok(Err(format!("SetOptions failed: 0x{:08X}", set_hr as u32)));
+        }
+
+        let title_w = to_wide(title);
+        let _ = set_title(dlg_raw, title_w.as_ptr());
+
+        let show_hr = show(dlg_raw, owner_hwnd.unwrap_or(0) as *mut c_void);
+        if show_hr < 0 {
+            release(dlg_raw);
+            if show_hr == HR_ERROR_CANCELLED {
+                return Ok(Ok(Vec::new()));
+            }
+            return Ok(Err(format!("Dialog failed: 0x{:08X}", show_hr as u32)));
+        }
+
+        let mut arr_raw: *mut c_void = std::ptr::null_mut();
+        let res_hr = get_results(dlg_raw, &mut arr_raw);
+        let out = if res_hr >= 0 && !arr_raw.is_null() {
+            let av = (*(arr_raw as *const ComObj)).vtbl;
+            let a_release: ReleaseFn = std::mem::transmute(*av.add(2));
+            let get_count: GetCountFn = std::mem::transmute(*av.add(7));
+            let get_item_at: GetItemAtFn = std::mem::transmute(*av.add(8));
+            let mut count: u32 = 0;
+            let mut picked = Vec::new();
+            let mut err_msg: Option<String> = None;
+            let cnt_hr = get_count(arr_raw, &mut count);
+            if cnt_hr < 0 {
+                err_msg = Some(format!("GetCount failed: 0x{:08X}", cnt_hr as u32));
+            } else {
+                for i in 0..count {
+                    let mut item_raw: *mut c_void = std::ptr::null_mut();
+                    let item_hr = get_item_at(arr_raw, i, &mut item_raw);
+                    if item_hr < 0 || item_raw.is_null() {
+                        err_msg = Some(format!("GetItemAt({i}) failed: 0x{:08X}", item_hr as u32));
+                        break;
+                    }
+                    let iv = (*(item_raw as *const ComObj)).vtbl;
+                    let i_release: ReleaseFn = std::mem::transmute(*iv.add(2));
+                    let get_display_name: GetDisplayNameFn = std::mem::transmute(*iv.add(5));
+                    let mut path_ptr: *mut u16 = std::ptr::null_mut();
+                    let dn_hr = get_display_name(item_raw, SIGDN_FILESYSPATH, &mut path_ptr);
+                    if dn_hr < 0 || path_ptr.is_null() {
+                        i_release(item_raw);
+                        err_msg = Some(format!("GetDisplayName({i}) failed: 0x{:08X}", dn_hr as u32));
+                        break;
+                    }
+                    let mut len = 0usize;
+                    while *path_ptr.add(len) != 0 {
+                        len += 1;
+                    }
+                    let s = String::from_utf16_lossy(std::slice::from_raw_parts(path_ptr, len));
+                    CoTaskMemFree(path_ptr as *const c_void);
+                    picked.push(s);
+                    i_release(item_raw);
+                }
+            }
+            a_release(arr_raw);
+            match err_msg {
+                Some(msg) => Err(msg),
+                None => Ok(picked),
+            }
+        } else {
+            Err(format!("GetResults failed: 0x{:08X}", res_hr as u32))
+        };
+
+        release(dlg_raw);
+        Ok(out)
     }
 }
 
+#[cfg(windows)]
+pub fn pick_files_dialog(
+    owner_hwnd: Option<isize>,
+    title: &str,
+    filter_label: &str,
+) -> Result<Vec<String>, String> {
+    let Some(dialog_guard) = DialogGuard::try_acquire() else {
+        return Ok(Vec::new());
+    };
+    let title_owned = title.to_string();
+    let filter_owned = filter_label.to_string();
+    run_on_sta_thread(move || {
+        let _guard = dialog_guard;
+        match pick_files_modern(owner_hwnd, &title_owned) {
+            Ok(res) => return res,
+            Err(()) => {}
+        }
+
+        use windows_sys::Win32::UI::Controls::Dialogs::{
+            CommDlgExtendedError, GetOpenFileNameW, OPENFILENAMEW, OFN_ALLOWMULTISELECT,
+            OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST,
+        };
+        const FNERR_BUFFERTOOSMALL: u32 = 0x3003;
+
+        // Fallback wide buffer (65,536 UTF-16 code units = 128 KiB).
+        let mut buf = vec![0u16; 65536];
+        let filter = to_wide(&format!("{filter_owned} (*.*)\0*.*\0"));
+        let title = to_wide(&title_owned);
+
+        let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+        ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+        ofn.hwndOwner = owner_hwnd.unwrap_or(0) as *mut _;
+        ofn.lpstrFilter = filter.as_ptr();
+        ofn.nFilterIndex = 1;
+        ofn.lpstrFile = buf.as_mut_ptr();
+        ofn.nMaxFile = buf.len() as u32;
+        ofn.lpstrTitle = title.as_ptr();
+        ofn.Flags = OFN_EXPLORER
+            | OFN_ALLOWMULTISELECT
+            | OFN_FILEMUSTEXIST
+            | OFN_PATHMUSTEXIST
+            | OFN_NOCHANGEDIR;
+
+        let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+        if ok == 0 {
+            let err = unsafe { CommDlgExtendedError() };
+            if err == 0 {
+                return Ok(Vec::new());
+            }
+            if err == FNERR_BUFFERTOOSMALL {
+                return Err(
+                    "Too many files selected for the file picker buffer; send in smaller batches or drop the folder"
+                        .into(),
+                );
+            }
+            return Err(format!("Failed to open file picker (0x{err:04X})"));
+        }
+
+        // Parse `\0`-delimited segments terminated by `\0\0`.
+        let mut parts = Vec::new();
+        let mut start = 0usize;
+        while start < buf.len() && buf[start] != 0 {
+            let mut end = start;
+            while end < buf.len() && buf[end] != 0 {
+                end += 1;
+            }
+            parts.push(String::from_utf16_lossy(&buf[start..end]));
+            start = end + 1;
+        }
+
+        if parts.is_empty() {
+            Ok(Vec::new())
+        } else if parts.len() == 1 {
+            Ok(parts)
+        } else {
+            let dir = Path::new(&parts[0]);
+            Ok(parts[1..]
+                .iter()
+                .map(|name| dir.join(name).display().to_string())
+                .collect())
+        }
+    })
+}
+
 #[cfg(not(windows))]
-pub fn pick_files_dialog(_owner_hwnd: Option<isize>) -> Result<Vec<String>, String> {
+pub fn pick_files_dialog(
+    _owner_hwnd: Option<isize>,
+    _title: &str,
+    _filter_label: &str,
+) -> Result<Vec<String>, String> {
     Ok(Vec::new())
 }
 
@@ -356,7 +654,7 @@ fn pick_folder_modern(
     owner_hwnd: Option<isize>,
     initial_dir: Option<&str>,
     title: &str,
-) -> Result<Option<String>, ()> {
+) -> Result<Result<Option<String>, String>, ()> {
     use core::ffi::c_void;
     use windows_sys::core::{GUID, HRESULT};
     use windows_sys::Win32::System::Com::{
@@ -423,17 +721,26 @@ fn pick_folder_modern(
         let get_result: GetResultFn = std::mem::transmute(*vtbl.add(20));
 
         let mut opts: u32 = 0;
-        let _ = get_options(dlg_raw, &mut opts);
-        let _ = set_options(
+        let opt_hr = get_options(dlg_raw, &mut opts);
+        if opt_hr < 0 {
+            release(dlg_raw);
+            return Ok(Err(format!("GetOptions failed: 0x{:08X}", opt_hr as u32)));
+        }
+        let set_hr = set_options(
             dlg_raw,
             opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR,
         );
+        if set_hr < 0 {
+            release(dlg_raw);
+            return Ok(Err(format!("SetOptions failed: 0x{:08X}", set_hr as u32)));
+        }
 
         let title_w = to_wide(title);
         let _ = set_title(dlg_raw, title_w.as_ptr());
 
-        if let Some(dir) = initial_dir.filter(|s| !s.trim().is_empty()) {
-            let dir_path = Path::new(dir.trim());
+        // Skip synchronous exists() probe for UNC network paths to avoid 20-30s offline hangs.
+        if let Some(dir) = initial_dir.map(str::trim).filter(|s| !s.is_empty() && !s.starts_with("\\\\")) {
+            let dir_path = Path::new(dir);
             if dir_path.exists() {
                 let dir_w = to_wide(&dir_path.display().to_string());
                 let mut folder_item: *mut c_void = std::ptr::null_mut();
@@ -456,7 +763,10 @@ fn pick_folder_modern(
         let show_hr = show(dlg_raw, owner_hwnd.unwrap_or(0) as *mut c_void);
         if show_hr < 0 {
             release(dlg_raw);
-            return Ok(None);
+            if show_hr == HR_ERROR_CANCELLED {
+                return Ok(Ok(None));
+            }
+            return Ok(Err(format!("Dialog failed: 0x{:08X}", show_hr as u32)));
         }
 
         let mut item_raw: *mut c_void = std::ptr::null_mut();
@@ -474,14 +784,14 @@ fn pick_folder_modern(
                 }
                 let s = String::from_utf16_lossy(std::slice::from_raw_parts(path_ptr, len));
                 CoTaskMemFree(path_ptr as *const c_void);
-                Some(s)
+                Ok(Some(s))
             } else {
-                None
+                Ok(None)
             };
             i_release(item_raw);
             picked
         } else {
-            None
+            Err(format!("GetResult failed: 0x{:08X}", res_hr as u32))
         };
 
         release(dlg_raw);
@@ -495,25 +805,25 @@ pub fn pick_folder_dialog(
     initial_dir: Option<&str>,
     title: &str,
 ) -> Result<Option<String>, String> {
-    use windows_sys::Win32::System::Com::{
-        CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED,
+    let Some(dialog_guard) = DialogGuard::try_acquire() else {
+        return Ok(None);
     };
-    use windows_sys::Win32::UI::Shell::{
-        SHBrowseForFolderW, SHGetPathFromIDListW, BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS,
-        BROWSEINFOW,
-    };
-
-    unsafe {
-        let com_rc = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
-        let need_uninit = com_rc >= 0;
+    let init_owned = initial_dir.map(|s| s.to_string());
+    let title_owned = title.to_string();
+    run_on_sta_thread(move || {
+        let _guard = dialog_guard;
+        use windows_sys::Win32::System::Com::CoTaskMemFree;
+        use windows_sys::Win32::UI::Shell::{
+            SHBrowseForFolderW, SHGetPathFromIDListW, BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS,
+            BROWSEINFOW,
+        };
 
         // Prefer modern Explorer-style IFileOpenDialog (address bar, Quick Access, search).
-        let modern = pick_folder_modern(owner_hwnd, initial_dir, title);
-        let result = match modern {
-            Ok(picked) => Ok(picked),
-            Err(()) => {
+        match pick_folder_modern(owner_hwnd, init_owned.as_deref(), &title_owned) {
+            Ok(picked) => picked,
+            Err(()) => unsafe {
                 // Fallback to legacy SHBrowseForFolderW only if IFileOpenDialog is unavailable.
-                let title_w = to_wide(title);
+                let title_w = to_wide(&title_owned);
                 let mut display = vec![0u16; 260];
                 let bi = BROWSEINFOW {
                     hwndOwner: owner_hwnd.unwrap_or(0) as *mut _,
@@ -543,14 +853,9 @@ pub fn pick_folder_dialog(
                 } else {
                     Ok(None)
                 }
-            }
-        };
-
-        if need_uninit {
-            CoUninitialize();
+            },
         }
-        result
-    }
+    })
 }
 
 #[cfg(not(windows))]
@@ -605,11 +910,30 @@ impl SingleInstanceGuard {
     }
 }
 
+#[cfg(windows)]
+fn strip_verbatim_prefix(path: &Path) -> std::path::PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        std::path::PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        // Only strip verbatim drive paths (e.g. C:\...), keep \\?\Volume{GUID}\ intact.
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            std::path::PathBuf::from(rest)
+        } else {
+            path.to_path_buf()
+        }
+    } else {
+        path.to_path_buf()
+    }
+}
+
 pub fn open_in_shell(path: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
+        let shell_path = strip_verbatim_prefix(path);
         std::process::Command::new("explorer")
-            .arg(path)
+            .arg(shell_path)
             .spawn()
             .map_err(|e| e.to_string())?;
         Ok(())
@@ -624,15 +948,41 @@ pub fn open_in_shell(path: &Path) -> Result<(), String> {
 pub fn reveal_in_shell(path: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
-        if path.is_file() {
-            std::process::Command::new("explorer")
-                .arg(format!("/select,{}", path.display()))
-                .spawn()
-                .map_err(|e| e.to_string())?;
-            Ok(())
+        let target = if path.exists() {
+            path.to_path_buf()
+        } else if let Some(parent) = path.parent().filter(|p| p.exists()) {
+            return open_in_shell(parent);
         } else {
-            open_in_shell(path)
+            return Err(format!("Path does not exist: {}", strip_verbatim_prefix(path).display()));
+        };
+
+        if !target.is_file() {
+            return open_in_shell(&target);
         }
+
+        // Strip `\\?\` verbatim prefix before calling Shell APIs (`ILCreateFromPathW` rejects it).
+        let shell_target = strip_verbatim_prefix(&target);
+
+        // Use SHOpenFolderAndSelectItems instead of `explorer /select,` to handle
+        // spaces, commas, quotes, and Unicode paths reliably and reuse open windows.
+        run_on_sta_thread(move || {
+            use windows_sys::Win32::UI::Shell::{
+                ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems,
+            };
+            let wide = to_wide(&shell_target.display().to_string());
+            unsafe {
+                let pidl = ILCreateFromPathW(wide.as_ptr());
+                if pidl.is_null() {
+                    return Err(format!("Failed to locate file: {}", shell_target.display()));
+                }
+                let hr = SHOpenFolderAndSelectItems(pidl, 0, std::ptr::null(), 0);
+                ILFree(pidl);
+                if hr < 0 {
+                    return Err(format!("Failed to open Explorer (0x{:08X})", hr as u32));
+                }
+            }
+            Ok(())
+        })
     }
     #[cfg(not(windows))]
     {

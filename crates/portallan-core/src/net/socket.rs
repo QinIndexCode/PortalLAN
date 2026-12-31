@@ -1,8 +1,20 @@
 use portallan_proto::{DEFAULT_TCP_PORT, TCP_PORT_FALLBACK_RANGE};
-use socket2::{Domain, Protocol, Socket, Type};
+use socket2::{Domain, Protocol, SockRef, Socket, TcpKeepalive, Type};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
+
+const TCP_KEEPALIVE_IDLE: Duration = Duration::from_secs(20);
+const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Enables OS-level TCP keepalive on an active socket so dead/half-open links are detected quickly.
+pub fn enable_tcp_keepalive(stream: &TcpStream) {
+    let keepalive = TcpKeepalive::new()
+        .with_time(TCP_KEEPALIVE_IDLE)
+        .with_interval(TCP_KEEPALIVE_INTERVAL);
+    let _ = SockRef::from(stream).set_tcp_keepalive(&keepalive);
+}
 
 /// Binds a raw TCP listener on `preferred_port` (or falls back through `41900..=41910`, then ephemeral `0`).
 pub async fn bind_tcp_listener(
@@ -67,6 +79,7 @@ pub async fn connect_raw_tcp(
     let tokio_sock = tokio::net::TcpSocket::from_std_stream(socket.into());
     let stream = tokio_sock.connect(target).await?;
     let _ = stream.set_nodelay(true);
+    enable_tcp_keepalive(&stream);
     Ok(stream)
 }
 

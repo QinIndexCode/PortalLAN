@@ -124,13 +124,20 @@ impl Frame {
         if pad_bytes == 0 {
             return self.encode();
         }
-        let extra = pad_bytes + 2;
-        if self.payload.len() + extra > MAX_FRAME_PAYLOAD_LEN {
+        let extra = pad_bytes
+            .checked_add(2)
+            .ok_or(FrameError::TooLarge(usize::MAX))?;
+        let total_payload = self
+            .payload
+            .len()
+            .checked_add(extra)
+            .ok_or(FrameError::TooLarge(usize::MAX))?;
+        if total_payload > MAX_FRAME_PAYLOAD_LEN {
             return Err(FrameError::TooLarge(
-                FRAME_HEADER_LEN + self.payload.len() + extra,
+                FRAME_HEADER_LEN.saturating_add(total_payload),
             ));
         }
-        let mut buf = Vec::with_capacity(FRAME_HEADER_LEN + self.payload.len() + extra);
+        let mut buf = Vec::with_capacity(FRAME_HEADER_LEN + total_payload);
         buf.push(PROTO_VERSION);
         buf.push(self.frame_type as u8);
         buf.push(self.flags | FLAG_HAS_PADDING);

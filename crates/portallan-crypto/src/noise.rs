@@ -106,7 +106,7 @@ impl NoiseHandshake {
                 state: transport,
                 bytes_sent: 0,
                 bytes_recv: 0,
-                created_at: Instant::now(),
+                last_rekey_at: Instant::now(),
                 last_rekey_sent: 0,
             },
             remote_pk,
@@ -120,7 +120,7 @@ pub struct NoiseTransport {
     state: TransportState,
     bytes_sent: u64,
     bytes_recv: u64,
-    created_at: Instant,
+    last_rekey_at: Instant,
     last_rekey_sent: u64,
 }
 
@@ -151,6 +151,7 @@ impl NoiseTransport {
     pub fn rekey_outgoing(&mut self) {
         self.state.rekey_outgoing();
         self.last_rekey_sent = self.bytes_sent;
+        self.last_rekey_at = Instant::now();
     }
 
     /// Receiver-side unidirectional rekey: call strictly UPON receiving `REKEY` control frame.
@@ -159,8 +160,15 @@ impl NoiseTransport {
     }
 
     pub fn should_rekey_outgoing(&self) -> bool {
+        self.should_rekey_outgoing_at(Instant::now())
+    }
+
+    pub fn should_rekey_outgoing_at(&self, now: Instant) -> bool {
+        let elapsed_secs = now
+            .saturating_duration_since(self.last_rekey_at)
+            .as_secs();
         self.bytes_sent.saturating_sub(self.last_rekey_sent) >= REKEY_BYTES_THRESHOLD
-            || self.created_at.elapsed().as_secs() >= REKEY_TIME_THRESHOLD_SECS
+            || elapsed_secs >= REKEY_TIME_THRESHOLD_SECS
     }
 
     pub fn bytes_sent(&self) -> u64 {
@@ -237,5 +245,35 @@ mod tests {
         let mut ik_resp = NoiseHandshake::new_ik_responder(&b).unwrap();
         let xm1 = xx_init.write_message(&[]).unwrap();
         assert!(ik_resp.read_message(&xm1).is_err());
+    }
+
+    #[test]
+    fn rekey_outgoing_resets_time_threshold() {
+        let a = DeviceIdentity::generate().unwrap();
+        let b = DeviceIdentity::generate().unwrap();
+        let mut init = NoiseHandshake::new_ik_initiator(&a, b.static_pk()).unwrap();
+        let mut resp = NoiseHandshake::new_ik_responder(&b).unwrap();
+        let m1 = init.write_message(&[]).unwrap();
+        resp.read_message(&m1).unwrap();
+        let m2 = resp.write_message(&[]).unwrap();
+        init.read_message(&m2).unwrap();
+        let (mut ta, _, _) = init.into_transport().unwrap();
+
+        let start = Instant::now();
+        let after_24h = start + std::time::Duration::from_secs(REKEY_TIME_THRESHOLD_SECS + 1);
+        assert!(!ta.should_rekey_outgoing_at(start));
+        assert!(ta.should_rekey_outgoing_at(after_24h));
+        ta.rekey_outgoing();
+        assert!(
+            !ta.should_rekey_outgoing(),
+            "rekey_outgoing must reset the 24h rekey timer"
+        );
+        // Advancing another 24h+1s from after rekey triggers rekey again.
+        let before_next_24h =
+            ta.last_rekey_at + std::time::Duration::from_secs(REKEY_TIME_THRESHOLD_SECS - 1);
+        assert!(!ta.should_rekey_outgoing_at(before_next_24h));
+        assert!(ta.should_rekey_outgoing_at(
+            ta.last_rekey_at + std::time::Duration::from_secs(REKEY_TIME_THRESHOLD_SECS + 1)
+        ));
     }
 }

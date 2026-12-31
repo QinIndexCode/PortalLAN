@@ -1,12 +1,14 @@
 use portallan_crypto::discovery::{open_beacon, seal_beacon, BEACON_LEN, ROLE_PROBE, ROLE_REPLY};
-use portallan_proto::{DEFAULT_UDP_PORT, MULTICAST_ADDR_V4};
+use portallan_proto::{DEFAULT_UDP_PORT, DISCOVERY_WINDOW_SECS, MULTICAST_ADDR_V4};
 use socket2::{Domain, Protocol, Socket, Type};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::sync::{Arc, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::UdpSocket;
+
+const REPLAY_CACHE_MAX_ENTRIES: usize = 1024;
 
 pub fn should_initiate_ik(local_device_id: &[u8; 16], remote_device_id: &[u8; 16]) -> bool {
     local_device_id > remote_device_id
@@ -25,6 +27,7 @@ pub struct StealthDiscovery {
     socket: Arc<UdpSocket>,
     multicast_addr: SocketAddr,
     paired_keys: Arc<RwLock<BTreeMap<String, [u8; 32]>>>,
+    seen_nonces: Arc<Mutex<HashMap<[u8; 16], Instant>>>,
     local_tcp_port: u16,
 }
 
@@ -42,12 +45,15 @@ impl StealthDiscovery {
 
         let mcast_ip: Ipv4Addr = MULTICAST_ADDR_V4.parse().unwrap();
         if join_multicast {
-            let _ = sock.join_multicast_v4(&mcast_ip, &Ipv4Addr::UNSPECIFIED);
+            if let Err(e) = sock.join_multicast_v4(&mcast_ip, &Ipv4Addr::UNSPECIFIED) {
+                tracing::warn!("join_multicast_v4 failed on {}: {e}", mcast_ip);
+            }
         }
         let std_udp: std::net::UdpSocket = sock.into();
         let socket = UdpSocket::from_std(std_udp)?;
+        // When bound to ephemeral port 0 (e.g. NodeConfig::default), still probe DEFAULT_UDP_PORT.
         let target_port = if udp_port == 0 {
-            socket.local_addr()?.port()
+            DEFAULT_UDP_PORT
         } else {
             udp_port
         };
@@ -55,6 +61,7 @@ impl StealthDiscovery {
             socket: Arc::new(socket),
             multicast_addr: SocketAddr::V4(SocketAddrV4::new(mcast_ip, target_port)),
             paired_keys: Arc::new(RwLock::new(BTreeMap::new())),
+            seen_nonces: Arc::new(Mutex::new(HashMap::new())),
             local_tcp_port,
         })
     }
@@ -104,6 +111,31 @@ impl StealthDiscovery {
         let Some((device_id, key, payload)) = matched else {
             return Ok(None);
         };
+        if payload.tcp_port == 0 {
+            return Ok(None);
+        }
+        // Short replay cache covering the full {-1, 0, +1} 5-minute acceptance span.
+        let mut nonce = [0u8; 16];
+        nonce.copy_from_slice(&buf[..16]);
+        {
+            let now_inst = Instant::now();
+            let ttl = Duration::from_secs(DISCOVERY_WINDOW_SECS * 3);
+            let mut cache = self.seen_nonces.lock().unwrap_or_else(|e| e.into_inner());
+            cache.retain(|_, seen_at| now_inst.duration_since(*seen_at) < ttl);
+            if cache.contains_key(&nonce) {
+                return Ok(None);
+            }
+            if cache.len() >= REPLAY_CACHE_MAX_ENTRIES {
+                if let Some(oldest_key) = cache
+                    .iter()
+                    .min_by_key(|(_, t)| *t)
+                    .map(|(k, _)| *k)
+                {
+                    cache.remove(&oldest_key);
+                }
+            }
+            cache.insert(nonce, now_inst);
+        }
         if payload.role_flags == ROLE_PROBE {
             let reply = seal_beacon(&key, now, self.local_tcp_port, ROLE_REPLY);
             let _ = self.socket.send_to(&reply, from).await;

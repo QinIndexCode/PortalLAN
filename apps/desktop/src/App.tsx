@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useState } from "react";
-import { listen } from "@tauri-apps/api/event";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { emit, listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { QrCode, Settings, Sun, Moon, Link2, X, Minus, MonitorSmartphone } from "lucide-react";
+import { AlertTriangle, QrCode, Settings, Sun, Moon, Link2, X, Minus, MonitorSmartphone, Smartphone } from "lucide-react";
 import { api } from "./lib/api";
 import { useI18n } from "./i18n";
 import type {
@@ -13,6 +13,7 @@ import type {
   QrTicketView,
   SasConfirmPayload,
   TransferRowView,
+  UpdateInfo,
 } from "./types";
 import { PortalMark } from "./components/PortalMark";
 import { QrBox } from "./components/QrBox";
@@ -21,12 +22,28 @@ import { TransferRow } from "./components/TransferRow";
 import { McpConfirmModal } from "./components/McpConfirmModal";
 import { SasConfirmModal } from "./components/SasConfirmModal";
 import { SettingsDrawer } from "./components/SettingsDrawer";
+import { GetAndroidModal } from "./components/GetAndroidModal";
+import { UpdateModal } from "./components/UpdateModal";
+
+function normVer(v: string | null | undefined): string {
+  return (v ?? "").trim().replace(/^[vV]/, "");
+}
+
+const THEME_STORAGE_KEY = "portallan.theme";
+
+function loadInitialTheme(): "light" | "dark" {
+  try {
+    const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
+    if (saved === "light" || saved === "dark") return saved;
+  } catch {
+    // ignore storage errors
+  }
+  return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+}
 
 export default function App() {
   const { t } = useI18n();
-  const [theme, setTheme] = useState<"light" | "dark">(() =>
-    window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"
-  );
+  const [theme, setTheme] = useState<"light" | "dark">(loadInitialTheme);
   const [status, setStatus] = useState<LocalNodeStatus | null>(null);
   const [devices, setDevices] = useState<PairedDeviceView[]>([]);
   const [transfers, setTransfers] = useState<TransferRowView[]>([]);
@@ -36,114 +53,260 @@ export default function App() {
   const [qrTicket, setQrTicket] = useState<QrTicketView | null>(null);
   const [pairRemaining, setPairRemaining] = useState(0);
   const [manualAddr, setManualAddr] = useState("");
+  const [manualConnecting, setManualConnecting] = useState(false);
   const [showManual, setShowManual] = useState(false);
   const [dragHoverId, setDragHoverId] = useState<string | null>(null);
-  const [toast, setToast] = useState<string | null>(null);
-  const [mcpConfirm, setMcpConfirm] = useState<McpConfirmPayload | null>(null);
-  const [sasConfirm, setSasConfirm] = useState<SasConfirmPayload | null>(null);
+  const [toast, setToast] = useState<{ text: string; isError: boolean } | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const refreshInFlightRef = useRef(false);
+  const refreshQueuedRef = useRef(false);
+  const [mcpQueue, setMcpQueue] = useState<Array<{ payload: McpConfirmPayload; receivedAtMs: number }>>([]);
+  const [sasQueue, setSasQueue] = useState<Array<{ payload: SasConfirmPayload; receivedAtMs: number }>>([]);
+  const [quitConfirmOpen, setQuitConfirmOpen] = useState(false);
+  const [showGetAndroid, setShowGetAndroid] = useState(false);
+  const [availableUpdate, setAvailableUpdate] = useState<UpdateInfo | null>(null);
+  const [dismissedMismatchIds, setDismissedMismatchIds] = useState<Record<string, string>>({});
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
   }, [theme]);
 
-  const showNotice = useCallback((text: string) => {
-    setToast(text);
-    window.setTimeout(() => setToast((cur) => (cur === text ? null : cur)), 2400);
+  useEffect(() => {
+    let cancelled = false;
+    let cleanupTheme: (() => void) | undefined;
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === THEME_STORAGE_KEY && (e.newValue === "light" || e.newValue === "dark")) {
+        setTheme(e.newValue);
+      }
+    };
+    window.addEventListener("storage", onStorage);
+    listen<string>("theme-changed", (ev) => {
+      if (ev.payload === "light" || ev.payload === "dark") {
+        setTheme(ev.payload);
+      }
+    })
+      .then((fn) => {
+        if (cancelled) fn();
+        else cleanupTheme = fn;
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      window.removeEventListener("storage", onStorage);
+      if (cleanupTheme) cleanupTheme();
+    };
   }, []);
 
-  const refresh = useCallback(async () => {
+  const toggleTheme = () => {
+    const next = theme === "dark" ? "light" : "dark";
+    setTheme(next);
     try {
-      const [st, devs, txs, logs] = await Promise.all([
-        api.getStatus(),
-        api.listDevices(),
-        api.listTransfers(),
-        api.listAuditLogs(),
-      ]);
-      setStatus(st);
-      setDevices(devs);
-      setTransfers(txs);
-      setAudits(logs);
+      window.localStorage.setItem(THEME_STORAGE_KEY, next);
     } catch {
-      // ignore during startup/shutdown race
+      // ignore storage errors
     }
+    emit("theme-changed", next).catch(() => {});
+  };
+
+  const showNotice = useCallback((text: string, isError = false) => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    setToast({ text, isError });
+    toastTimerRef.current = window.setTimeout(
+      () => {
+        setToast((cur) => (cur?.text === text ? null : cur));
+        toastTimerRef.current = null;
+      },
+      isError ? 5000 : 2600
+    );
   }, []);
 
   useEffect(() => {
-    refresh();
-    const poll = window.setInterval(refresh, 1200);
-    const unlistenConfirm = listen<McpConfirmPayload>("mcp-confirm-request", (e) => {
-      setMcpConfirm(e.payload);
-    });
-    const unlistenSas = listen<SasConfirmPayload>("sas-confirm-request", (e) => {
-      setSasConfirm(e.payload);
-    });
-    const unlistenRefresh = listen("state-updated", () => {
-      refresh();
-    });
-    const unlistenToast = listen<{ transfers?: TransferRowView[] }>("toast-state", (e) => {
-      const updated = e.payload?.transfers;
-      if (!updated || updated.length === 0) return;
-      setTransfers((prev) => {
-        const next = [...prev];
-        for (const item of updated) {
-          const idx = next.findIndex((r) => r.id === item.id);
-          if (idx >= 0) {
-            next[idx] = item;
-          } else {
-            next.unshift(item);
-          }
-        }
-        return next;
-      });
-    });
     return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
+
+  const refresh = useCallback(async () => {
+    if (refreshInFlightRef.current) {
+      refreshQueuedRef.current = true;
+      return;
+    }
+    refreshInFlightRef.current = true;
+    try {
+      do {
+        refreshQueuedRef.current = false;
+        const [st, devs, txs, logs] = await Promise.all([
+          api.getStatus(),
+          api.listDevices(),
+          api.listTransfers(),
+          api.listAuditLogs(),
+        ]);
+        setStatus(st);
+        setDevices(devs);
+        setTransfers(txs);
+        setAudits(logs);
+      } while (refreshQueuedRef.current);
+    } catch {
+      // ignore during startup/shutdown race
+    } finally {
+      refreshInFlightRef.current = false;
+    }
+  }, []);
+
+  const refreshRef = useRef(refresh);
+  const showNoticeRef = useRef(showNotice);
+  const tRef = useRef(t);
+  refreshRef.current = refresh;
+  showNoticeRef.current = showNotice;
+  tRef.current = t;
+
+  useEffect(() => {
+    let cancelled = false;
+    const cleanups: Array<() => void> = [];
+    const track = (p: Promise<() => void>) => {
+      p.then((fn) => {
+        if (cancelled) fn();
+        else cleanups.push(fn);
+      }).catch(() => {});
+    };
+
+    refresh();
+    api.getAvailableUpdate().then((u) => {
+      if (!cancelled && u) setAvailableUpdate(u);
+    }).catch(() => {});
+    const poll = window.setInterval(() => {
+      if (!document.hidden && !refreshInFlightRef.current) {
+        refresh();
+      }
+    }, 1200);
+    const onVisibility = () => {
+      if (!document.hidden) {
+        refresh();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    track(
+      listen<McpConfirmPayload>("mcp-confirm-request", (e) => {
+        const nowMs = Date.now();
+        setMcpQueue((prev) =>
+          prev.some((x) => x.payload.request_id === e.payload.request_id)
+            ? prev
+            : [...prev, { payload: e.payload, receivedAtMs: nowMs }]
+        );
+      })
+    );
+    track(
+      listen<SasConfirmPayload>("sas-confirm-request", (e) => {
+        const nowMs = Date.now();
+        setSasQueue((prev) =>
+          prev.some((x) => x.payload.request_id === e.payload.request_id)
+            ? prev
+            : [...prev, { payload: e.payload, receivedAtMs: nowMs }]
+        );
+      })
+    );
+    track(
+      listen("quit-confirm-request", () => {
+        setQuitConfirmOpen(true);
+      })
+    );
+    track(
+      listen("state-updated", () => {
+        refresh();
+      })
+    );
+    track(
+      listen<UpdateInfo>("update-available", (e) => {
+        if (e.payload) setAvailableUpdate(e.payload);
+      })
+    );
+    track(
+      listen<{ transfers?: TransferRowView[] }>("toast-state", (e) => {
+        const updated = e.payload?.transfers;
+        if (!updated || updated.length === 0) return;
+        setTransfers((prev) => {
+          const next = [...prev];
+          const fresh: TransferRowView[] = [];
+          for (const item of updated) {
+            const idx = next.findIndex((r) => r.id === item.id);
+            if (idx >= 0) {
+              next[idx] = item;
+            } else {
+              fresh.push(item);
+            }
+          }
+          return fresh.length > 0 ? [...fresh, ...next] : next;
+        });
+      })
+    );
+    return () => {
+      cancelled = true;
       window.clearInterval(poll);
-      unlistenConfirm.then((fn) => fn());
-      unlistenSas.then((fn) => fn());
-      unlistenRefresh.then((fn) => fn());
-      unlistenToast.then((fn) => fn());
+      document.removeEventListener("visibilitychange", onVisibility);
+      for (const fn of cleanups) fn();
     };
   }, [refresh]);
 
   useEffect(() => {
+    let cancelled = false;
     let cleanup: (() => void) | undefined;
     try {
       getCurrentWebview()
         .onDragDropEvent(async (event) => {
           const payload = event.payload;
-          if (payload.type === "over") {
-            const el = document.elementFromPoint(payload.position.x, payload.position.y);
+          const dpr = window.devicePixelRatio || 1;
+          if (payload.type === "enter" || payload.type === "over") {
+            const el = document.elementFromPoint(payload.position.x / dpr, payload.position.y / dpr);
             const card = el?.closest("[data-device-id]") as HTMLElement | null;
             setDragHoverId(card?.dataset.deviceId ?? null);
           } else if (payload.type === "leave") {
             setDragHoverId(null);
           } else if (payload.type === "drop") {
-            const el = document.elementFromPoint(payload.position.x, payload.position.y);
+            const el = document.elementFromPoint(payload.position.x / dpr, payload.position.y / dpr);
             const card = el?.closest("[data-device-id]") as HTMLElement | null;
             const targetId = card?.dataset.deviceId;
             setDragHoverId(null);
-            if (targetId && payload.paths.length > 0) {
-              try {
-                await api.sendFilesToDevice(targetId, payload.paths, "default");
-                showNotice(t("app.noticeSendingFiles", { count: payload.paths.length }));
-                refresh();
-              } catch (err) {
-                showNotice(t("app.noticeSendFailed", { err: String(err) }));
+            if (payload.paths.length === 0) return;
+            if (!targetId) {
+              showNoticeRef.current(tRef.current("app.noticeDropOutside"), true);
+              return;
+            }
+            try {
+              const res = await api.sendFilesToDevice(targetId, payload.paths, "default");
+              if (res.skipped_count > 0) {
+                showNoticeRef.current(
+                  tRef.current("app.noticeSkippedFiles", {
+                    sent: res.file_count,
+                    skipped: res.skipped_count,
+                    sample: res.skipped_sample ?? "",
+                  })
+                );
+              } else {
+                showNoticeRef.current(tRef.current("app.noticeSendingFiles", { count: res.file_count }));
               }
+              refreshRef.current();
+            } catch (err) {
+              showNoticeRef.current(tRef.current("app.noticeSendFailed", { err: String(err) }), true);
             }
           }
         })
         .then((fn) => {
-          cleanup = fn;
+          if (cancelled) fn();
+          else cleanup = fn;
         })
         .catch(() => {});
     } catch {
       // outside Tauri webview
     }
     return () => {
+      cancelled = true;
       if (cleanup) cleanup();
     };
-  }, [refresh, showNotice, t]);
+  }, []);
 
   useEffect(() => {
     if (!qrTicket) {
@@ -161,14 +324,222 @@ export default function App() {
   }, [qrTicket]);
 
   const togglePairQr = async () => {
-    if (qrTicket) {
-      await api.closePairing();
-      setQrTicket(null);
-      return;
+    try {
+      if (qrTicket) {
+        await api.closePairing();
+        setQrTicket(null);
+        return;
+      }
+      const ticket = await api.openPairingQr();
+      setQrTicket(ticket);
+    } catch (e) {
+      showNotice(t("app.noticeOpenPairFailed", { err: String(e) }), true);
     }
-    const ticket = await api.openPairingQr();
-    setQrTicket(ticket);
   };
+
+  const submitManualConnect = async () => {
+    const raw = manualAddr.trim();
+    if (!raw || manualConnecting) return;
+    setManualConnecting(true);
+    try {
+      const res = await api.connectManual(raw, true);
+      showNotice(res);
+      setShowManual(false);
+      setManualAddr("");
+      refresh();
+    } catch (e) {
+      showNotice(t("app.noticeConnectFailed", { err: String(e) }), true);
+    } finally {
+      setManualConnecting(false);
+    }
+  };
+
+  const handleMcpRespond = useCallback(async (requestId: string, allow: boolean) => {
+    setMcpQueue((prev) => prev.filter((item) => item.payload.request_id !== requestId));
+    try {
+      await api.respondMcpConfirm(requestId, allow);
+    } catch {
+      // ignore if request already expired on backend
+    }
+  }, []);
+
+  const handleSasRespond = useCallback(async (requestId: string, allow: boolean) => {
+    setSasQueue((prev) => prev.filter((item) => item.payload.request_id !== requestId));
+    try {
+      await api.respondSasConfirm(requestId, allow);
+    } catch {
+      // ignore if request already expired on backend
+    }
+  }, []);
+
+  const activeMcpConfirm = mcpQueue[0] ?? null;
+  const activeSasConfirm = sasQueue[0] ?? null;
+
+  const protoMismatchPeer = status
+    ? devices.find(
+        (d) =>
+          d.online &&
+          d.peer_proto_version !== null &&
+          d.peer_proto_version !== undefined &&
+          d.peer_proto_version !== status.proto_version
+      ) ?? null
+    : null;
+  const appMismatchPeer =
+    status && !protoMismatchPeer
+      ? devices.find((d) => {
+          if (!d.online || !d.peer_app_version) return false;
+          const pv = normVer(d.peer_app_version);
+          const lv = normVer(status.app_version);
+          return pv !== "" && pv !== lv && dismissedMismatchIds[d.device_id] !== pv;
+        }) ?? null
+      : null;
+
+  const showUpdateModal =
+    availableUpdate !== null &&
+    !quitConfirmOpen &&
+    !activeSasConfirm &&
+    !activeMcpConfirm &&
+    !showGetAndroid &&
+    !qrTicket &&
+    !showSettings;
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (quitConfirmOpen) {
+        e.preventDefault();
+        e.stopPropagation?.();
+        setQuitConfirmOpen(false);
+        return;
+      }
+      if (showGetAndroid) {
+        return;
+      }
+      if (activeSasConfirm) {
+        e.preventDefault();
+        e.stopPropagation?.();
+        handleSasRespond(activeSasConfirm.payload.request_id, false);
+        return;
+      }
+      if (activeMcpConfirm) {
+        e.preventDefault();
+        e.stopPropagation?.();
+        handleMcpRespond(activeMcpConfirm.payload.request_id, false);
+        return;
+      }
+      if (showUpdateModal) {
+        e.preventDefault();
+        e.stopPropagation?.();
+        setAvailableUpdate(null);
+        api.snoozeUpdate().catch(() => {});
+        return;
+      }
+      if (showSettings && status !== null) {
+        e.preventDefault();
+        e.stopPropagation?.();
+        setShowSettings(false);
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [quitConfirmOpen, showGetAndroid, showUpdateModal, activeSasConfirm, activeMcpConfirm, showSettings, status, handleSasRespond, handleMcpRespond]);
+
+  const handleCheckUpdatesAndPrompt = useCallback(async () => {
+    try {
+      const info = await api.checkForUpdates(true);
+      if (info) {
+        setShowSettings(false);
+        setAvailableUpdate(info);
+      } else if (status) {
+        showNotice(t("settings.upToDate", { ver: status.app_version }));
+      }
+    } catch (e) {
+      showNotice(t("settings.updateCheckFailed", { err: String(e) }), true);
+    }
+  }, [status, showNotice, t]);
+
+  const modals = (
+    <>
+      {activeMcpConfirm && (
+        <McpConfirmModal
+          key={activeMcpConfirm.payload.request_id}
+          request={activeMcpConfirm.payload}
+          receivedAtMs={activeMcpConfirm.receivedAtMs}
+          onRespond={(allow) => handleMcpRespond(activeMcpConfirm.payload.request_id, allow)}
+        />
+      )}
+
+      {activeSasConfirm && (
+        <SasConfirmModal
+          key={activeSasConfirm.payload.request_id}
+          request={activeSasConfirm.payload}
+          receivedAtMs={activeSasConfirm.receivedAtMs}
+          onRespond={(allow) => handleSasRespond(activeSasConfirm.payload.request_id, allow)}
+        />
+      )}
+
+      {showGetAndroid && (
+        <GetAndroidModal onClose={() => setShowGetAndroid(false)} />
+      )}
+
+      {showUpdateModal && availableUpdate && (
+        <UpdateModal
+          update={availableUpdate}
+          currentVersion={status?.app_version ?? "1.1.0"}
+          onUpdateNow={() => {
+            api.openReleaseUrl(availableUpdate.html_url).catch((e) =>
+              showNotice(t("app.noticeActionFailed", { err: String(e) }), true)
+            );
+          }}
+          onSnooze={() => {
+            setAvailableUpdate(null);
+            api.snoozeUpdate().catch(() => {});
+          }}
+          onIgnore={() => {
+            const ver = availableUpdate.version;
+            setAvailableUpdate(null);
+            api.ignoreUpdateVersion(ver).then(refresh).catch(() => {});
+          }}
+          onShareAndroid={() => {
+            setAvailableUpdate(null);
+            setShowGetAndroid(true);
+          }}
+        />
+      )}
+
+      {quitConfirmOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={t("quit.title")}
+          className="pl-backdrop-enter fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4"
+        >
+          <div className="pl-modal-enter w-full max-w-[340px] rounded-[12px] border border-[var(--border-strong)] bg-[var(--bg-surface)] p-4">
+            <div className="text-[13px] font-semibold text-[var(--ink-primary)]">
+              {t("quit.title")}
+            </div>
+            <p className="mt-1.5 text-[12px] text-[var(--ink-secondary)]">{t("quit.body")}</p>
+            <div className="mt-3.5 flex justify-end gap-2">
+              <button
+                autoFocus
+                onClick={() => setQuitConfirmOpen(false)}
+                className="pl-press rounded-[8px] border border-[var(--border)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12px] text-[var(--ink-primary)] hover:bg-[var(--bg-tint)]"
+              >
+                {t("quit.cancel")}
+              </button>
+              <button
+                onClick={() => api.quitApp().catch(() => {})}
+                className="pl-press rounded-[8px] px-3 py-1.5 text-[12px] font-medium"
+                style={{ background: "var(--led-error)", color: "#fff" }}
+              >
+                {t("quit.confirm")}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </>
+  );
 
   if (showSettings && status) {
     return (
@@ -178,13 +549,19 @@ export default function App() {
           audits={audits}
           onClose={() => setShowSettings(false)}
           onRefresh={refresh}
+          onOpenGetAndroid={() => setShowGetAndroid(true)}
+          onUpdateFound={(info) => {
+            setShowSettings(false);
+            setAvailableUpdate(info);
+          }}
         />
+        {modals}
       </div>
     );
   }
 
   return (
-    <div className="flex h-full flex-col border border-[var(--border-strong)] bg-[var(--bg-canvas)]">
+    <div className="pl-view-enter flex h-full flex-col border border-[var(--border-strong)] bg-[var(--bg-canvas)]">
       <header
         data-tauri-drag-region
         className="flex items-center justify-between border-b border-[var(--border)] bg-[var(--bg-surface)] px-4 py-3"
@@ -229,14 +606,23 @@ export default function App() {
         <div className="flex items-center gap-1">
           <button
             title={t("common.toggleTheme")}
-            onClick={() => setTheme((cur) => (cur === "dark" ? "light" : "dark"))}
+            aria-label={t("common.toggleTheme")}
+            onClick={toggleTheme}
             className="flex h-7 w-7 items-center justify-center rounded-[7px] border border-[var(--border)] bg-[var(--bg-canvas)] text-[var(--ink-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--ink-primary)]"
           >
             {theme === "dark" ? <Sun size={14} strokeWidth={1.6} /> : <Moon size={14} strokeWidth={1.6} />}
           </button>
           <button
             title={t("common.settings")}
-            onClick={() => setShowSettings(true)}
+            aria-label={t("common.settings")}
+            onClick={() => {
+              if (!status) {
+                showNotice(t("app.noticeNodeNotReady"), true);
+                refresh();
+                return;
+              }
+              setShowSettings(true);
+            }}
             className="flex h-7 w-7 items-center justify-center rounded-[7px] border border-[var(--border)] bg-[var(--bg-canvas)] text-[var(--ink-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--ink-primary)]"
           >
             <Settings size={14} strokeWidth={1.6} />
@@ -244,14 +630,14 @@ export default function App() {
           <span className="mx-1 h-4 w-px bg-[var(--border)]" />
           <button
             title={t("common.minimize")}
-            onClick={() => getCurrentWindow().minimize()}
+            onClick={() => getCurrentWindow().minimize().catch(() => {})}
             className="flex h-7 w-7 items-center justify-center rounded-[7px] text-[var(--ink-tertiary)] transition-colors hover:bg-[var(--bg-tint)] hover:text-[var(--ink-primary)]"
           >
             <Minus size={14} strokeWidth={1.6} />
           </button>
           <button
             title={t("common.hideToTray")}
-            onClick={() => api.hideWindow()}
+            onClick={() => api.hideWindow().catch(() => {})}
             className="flex h-7 w-7 items-center justify-center rounded-[7px] text-[var(--ink-tertiary)] transition-colors hover:bg-[var(--bg-tint)] hover:text-[var(--ink-primary)]"
           >
             <X size={14} strokeWidth={1.6} />
@@ -263,7 +649,7 @@ export default function App() {
         <div className="flex gap-2">
           <button
             onClick={togglePairQr}
-            className="flex h-10 flex-[1.2] items-center justify-center gap-2 rounded-[8px] text-[12.5px] font-medium transition-opacity hover:opacity-90"
+            className="pl-press flex h-10 flex-[1.2] items-center justify-center gap-2 rounded-[8px] text-[12.5px] font-medium hover:opacity-90"
             style={{ background: "var(--accent)", color: "var(--accent-ink)" }}
           >
             <QrCode size={15} strokeWidth={1.7} />
@@ -273,7 +659,7 @@ export default function App() {
           </button>
           <button
             onClick={() => setShowManual((v) => !v)}
-            className="flex h-10 flex-1 items-center justify-center gap-1.5 rounded-[8px] border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[12.5px] font-medium text-[var(--ink-primary)] transition-colors hover:bg-[var(--bg-tint)]"
+            className="pl-press flex h-10 flex-1 items-center justify-center gap-1.5 rounded-[8px] border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[12.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-tint)]"
           >
             <Link2 size={15} strokeWidth={1.6} />
             {t("app.directIp")}
@@ -281,7 +667,7 @@ export default function App() {
         </div>
 
         {qrTicket && (
-          <div className="overflow-hidden rounded-[12px] border border-[var(--border-strong)] bg-[var(--bg-surface)]">
+          <div className="pl-panel-enter overflow-hidden rounded-[12px] border border-[var(--border-strong)] bg-[var(--bg-surface)]">
             <div className="flex items-center gap-3.5 p-3.5">
               <QrBox value={qrTicket.uri} size={108} />
               <div className="min-w-0 flex-1">
@@ -303,6 +689,17 @@ export default function App() {
                     </div>
                   ))}
                 </div>
+                <button
+                  onClick={() => {
+                    api.closePairing().catch(() => {});
+                    setQrTicket(null);
+                    setShowGetAndroid(true);
+                  }}
+                  className="pl-press mt-2 inline-flex items-center gap-1 text-[11px] font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
+                >
+                  <Smartphone size={11.5} strokeWidth={1.7} />
+                  {t("app.getAndroidLink")}
+                </button>
               </div>
             </div>
             <div className="h-[2px] w-full bg-[var(--bg-tint)]">
@@ -317,32 +714,206 @@ export default function App() {
           </div>
         )}
 
+        {protoMismatchPeer && status && (
+          <div
+            className="pl-panel-enter rounded-[12px] border px-3 py-2.5 text-[11.5px]"
+            style={{
+              borderColor: "var(--led-error)",
+              background: "var(--led-error-soft)",
+              color: "var(--led-error)",
+            }}
+          >
+            <div className="flex items-center gap-1.5 font-semibold">
+              <AlertTriangle size={13.5} strokeWidth={1.7} />
+              <span>{t("peerVersion.protoMismatchTitle")}</span>
+            </div>
+            <div className="mt-1 opacity-90">
+              {t("peerVersion.protoMismatchBody", {
+                alias: protoMismatchPeer.alias,
+                peerProto: protoMismatchPeer.peer_proto_version ?? "?",
+                localProto: status.proto_version,
+              })}
+            </div>
+            <div className="mt-2 flex items-center gap-1.5">
+              <button
+                onClick={handleCheckUpdatesAndPrompt}
+                className="pl-press rounded-[7px] border border-[var(--led-error)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium hover:opacity-85"
+              >
+                {t("peerVersion.updateBtn")}
+              </button>
+              {protoMismatchPeer.device_kind === "android" && (
+                <button
+                  onClick={() => setShowGetAndroid(true)}
+                  className="pl-press rounded-[7px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-tint)]"
+                >
+                  {t("peerVersion.getAndroidBtn")}
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {appMismatchPeer && status && (
+          <div
+            className="pl-panel-enter rounded-[12px] border px-3 py-2.5 text-[11.5px]"
+            style={{
+              borderColor: "var(--border-strong)",
+              background: "var(--bg-surface)",
+              color: "var(--ink-primary)",
+            }}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="flex items-center gap-1.5 text-[12px] font-semibold">
+                <span className="led" style={{ background: "var(--led-mcp)" }} />
+                {t("peerVersion.mismatchTitle")}
+              </span>
+              <button
+                aria-label={t("common.close")}
+                onClick={() => {
+                  const pv = normVer(appMismatchPeer.peer_app_version);
+                  setDismissedMismatchIds((prev) => ({
+                    ...prev,
+                    [appMismatchPeer.device_id]: pv,
+                  }));
+                }}
+                className="pl-press rounded-[5px] p-0.5 text-[var(--ink-tertiary)] hover:bg-[var(--bg-tint)] hover:text-[var(--ink-primary)]"
+              >
+                <X size={12.5} strokeWidth={1.7} />
+              </button>
+            </div>
+            <div className="mt-1 text-[11px] text-[var(--ink-secondary)]">
+              {t("peerVersion.mismatchBody", {
+                alias: appMismatchPeer.alias,
+                peer: normVer(appMismatchPeer.peer_app_version),
+                local: normVer(status.app_version),
+              })}
+            </div>
+            <div className="mt-2 flex items-center gap-1.5">
+              <button
+                onClick={handleCheckUpdatesAndPrompt}
+                className="pl-press rounded-[7px] border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2.5 py-1 text-[11px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-tint)]"
+              >
+                {t("peerVersion.updateBtn")}
+              </button>
+              {appMismatchPeer.device_kind === "android" && (
+                <button
+                  onClick={() => setShowGetAndroid(true)}
+                  className="pl-press rounded-[7px] border border-[var(--border)] bg-[var(--bg-canvas)] px-2.5 py-1 text-[11px] font-medium text-[var(--ink-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--ink-primary)]"
+                >
+                  {t("peerVersion.getAndroidBtn")}
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {status?.ipc_error && (
+          <div
+            className="rounded-[12px] border px-3 py-2 text-[11.5px]"
+            style={{
+              borderColor: "var(--led-error)",
+              background: "var(--led-error-soft)",
+              color: "var(--led-error)",
+            }}
+          >
+            <div className="flex items-center gap-1.5 font-semibold">
+              <AlertTriangle size={14} strokeWidth={1.7} />
+              <span>{t("app.ipcErrorTitle")}</span>
+            </div>
+            <div data-selectable className="mono mt-1 break-words text-[10.5px] opacity-90">
+              {status.ipc_error}
+            </div>
+          </div>
+        )}
+
+        {status?.storage_error && (
+          <div
+            className="rounded-[12px] border px-3 py-2.5 text-[11.5px]"
+            style={{
+              borderColor: "var(--led-error)",
+              background: "var(--led-error-soft)",
+              color: "var(--led-error)",
+            }}
+          >
+            <div className="flex items-center gap-1.5 font-semibold">
+              <AlertTriangle size={14} strokeWidth={1.7} />
+              <span>{t("app.storageErrorTitle")}</span>
+            </div>
+            <div data-selectable className="mono mt-1 break-words text-[10.5px] opacity-90">
+              {status.storage_error}
+            </div>
+            <div className="mt-2 flex items-center gap-1.5">
+              <button
+                onClick={async () => {
+                  try {
+                    await api.setReceiveRoot(status.receive_root);
+                    showNotice(t("app.noticeRootRecovered"));
+                    refresh();
+                  } catch (e) {
+                    showNotice(t("app.noticeRootRetryFailed", { err: String(e) }), true);
+                  }
+                }}
+                className="rounded-[7px] border border-[var(--led-error)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium hover:opacity-85"
+              >
+                {t("app.retryStorage")}
+              </button>
+              <button
+                onClick={() => setShowSettings(true)}
+                className="rounded-[7px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-tint)]"
+              >
+                {t("app.openSettings")}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {status?.settings_warning && (
+          <div
+            className="rounded-[12px] border px-3 py-2 text-[11.5px]"
+            style={{
+              borderColor: "var(--led-mcp)",
+              background: "var(--led-mcp-soft)",
+              color: "var(--led-mcp)",
+            }}
+          >
+            <div className="flex items-center gap-1.5 font-semibold">
+              <AlertTriangle size={14} strokeWidth={1.7} />
+              <span>{t("app.settingsWarningTitle")}</span>
+            </div>
+            <div data-selectable className="mono mt-1 break-words text-[10.5px] opacity-90">
+              {status.settings_warning}
+            </div>
+          </div>
+        )}
+
         {showManual && (
-          <div className="flex items-center gap-1.5 rounded-[12px] border border-[var(--border-strong)] bg-[var(--bg-surface)] p-2.5">
+          <div className="pl-panel-enter flex items-center gap-1.5 rounded-[12px] border border-[var(--border-strong)] bg-[var(--bg-surface)] p-2.5">
             <input
+              autoFocus
+              disabled={manualConnecting}
               value={manualAddr}
               onChange={(e) => setManualAddr(e.target.value)}
-              placeholder={t("app.manualPlaceholder")}
-              className="mono min-w-0 flex-1 rounded-[8px] border border-[var(--border)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-[11.5px] text-[var(--ink-primary)] outline-none focus:border-[var(--border-strong)]"
-            />
-            <button
-              onClick={async () => {
-                try {
-                  const res = await api.connectManual(manualAddr.trim(), true);
-                  showNotice(res);
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  submitManualConnect();
+                } else if (e.key === "Escape") {
                   setShowManual(false);
-                  setManualAddr("");
-                  refresh();
-                } catch (e) {
-                  showNotice(t("app.noticeConnectFailed", { err: String(e) }));
                 }
               }}
-              className="rounded-[8px] px-3 py-1.5 text-[11.5px] font-medium"
+              placeholder={t("app.manualPlaceholder")}
+              className="mono min-w-0 flex-1 rounded-[8px] border border-[var(--border)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-[11.5px] text-[var(--ink-primary)] outline-none focus:border-[var(--border-strong)] disabled:opacity-50"
+            />
+            <button
+              disabled={manualConnecting || !manualAddr.trim()}
+              onClick={submitManualConnect}
+              className="rounded-[8px] px-3 py-1.5 text-[11.5px] font-medium disabled:opacity-50"
               style={{ background: "var(--accent)", color: "var(--accent-ink)" }}
             >
               {t("common.connect")}
             </button>
             <button
+              aria-label={t("common.close")}
               onClick={() => setShowManual(false)}
               className="rounded-[7px] p-1 text-[var(--ink-tertiary)] hover:bg-[var(--bg-tint)] hover:text-[var(--ink-primary)]"
             >
@@ -352,8 +923,23 @@ export default function App() {
         )}
 
         {toast && (
-          <div className="mono rounded-[9px] bg-[var(--ink-primary)] px-3 py-2 text-[11px] text-[var(--bg-canvas)]">
-            {toast}
+          <div
+            data-selectable
+            className="pl-panel-enter mono break-words rounded-[9px] px-3 py-2 text-[11px]"
+            style={
+              toast.isError
+                ? {
+                    background: "var(--led-error-soft)",
+                    color: "var(--led-error)",
+                    border: "1px solid var(--led-error)",
+                  }
+                : {
+                    background: "var(--ink-primary)",
+                    color: "var(--bg-canvas)",
+                  }
+            }
+          >
+            {toast.text}
           </div>
         )}
 
@@ -399,35 +985,65 @@ export default function App() {
                   onDropFiles={() => showNotice(t("app.noticeDropExplorer"))}
                   onPickFiles={async () => {
                     try {
-                      const paths = await api.pickFiles();
+                      const paths = await api.pickFiles(t("dialogs.pickSendFiles"));
                       if (paths.length === 0) return;
-                      await api.sendFilesToDevice(dev.device_id, paths, "default");
-                      showNotice(t("app.noticeSendingFiles", { count: paths.length }));
+                      const res = await api.sendFilesToDevice(dev.device_id, paths, "default");
+                      if (res.skipped_count > 0) {
+                        showNotice(
+                          t("app.noticeSkippedFiles", {
+                            sent: res.file_count,
+                            skipped: res.skipped_count,
+                            sample: res.skipped_sample ?? "",
+                          })
+                        );
+                      } else {
+                        showNotice(t("app.noticeSendingFiles", { count: res.file_count }));
+                      }
                       refresh();
                     } catch (e) {
-                      showNotice(t("app.noticeSendFailed", { err: String(e) }));
+                      showNotice(t("app.noticeSendFailed", { err: String(e) }), true);
                     }
                   }}
                   onPickFolder={async () => {
                     try {
                       const folder = await api.pickFolder(undefined, t("dialogs.pickSendFolder"));
                       if (!folder) return;
-                      await api.sendFilesToDevice(dev.device_id, [folder], "default");
-                      showNotice(t("app.noticeSendingFolder"));
+                      const res = await api.sendFilesToDevice(dev.device_id, [folder], "default");
+                      if (res.skipped_count > 0) {
+                        showNotice(
+                          t("app.noticeSkippedFiles", {
+                            sent: res.file_count,
+                            skipped: res.skipped_count,
+                            sample: res.skipped_sample ?? "",
+                          })
+                        );
+                      } else {
+                        showNotice(t("app.noticeSendingFolder"));
+                      }
                       refresh();
                     } catch (e) {
-                      showNotice(t("app.noticeSendFailed", { err: String(e) }));
+                      showNotice(t("app.noticeSendFailed", { err: String(e) }), true);
                     }
                   }}
                   onPickForInbox={async () => {
                     try {
-                      const paths = await api.pickFiles();
+                      const paths = await api.pickFiles(t("dialogs.pickSendFiles"));
                       if (paths.length === 0) return;
-                      await api.sendFilesToDevice(dev.device_id, paths, "agent_inbox");
-                      showNotice(t("app.noticeSentInbox", { alias: dev.alias }));
+                      const res = await api.sendFilesToDevice(dev.device_id, paths, "agent_inbox");
+                      if (res.skipped_count > 0) {
+                        showNotice(
+                          t("app.noticeSkippedFiles", {
+                            sent: res.file_count,
+                            skipped: res.skipped_count,
+                            sample: res.skipped_sample ?? "",
+                          })
+                        );
+                      } else {
+                        showNotice(t("app.noticeSentInbox", { alias: dev.alias }));
+                      }
                       refresh();
                     } catch (e) {
-                      showNotice(t("app.noticeSendFailed", { err: String(e) }));
+                      showNotice(t("app.noticeSendFailed", { err: String(e) }), true);
                     }
                   }}
                   onSendClipboard={async () => {
@@ -435,12 +1051,21 @@ export default function App() {
                       await api.sendClipboardText(dev.device_id);
                       showNotice(t("app.noticeClipboardSent", { alias: dev.alias }));
                     } catch (e) {
-                      showNotice(t("app.noticeSendFailed", { err: String(e) }));
+                      const errStr = String(e);
+                      if (errStr.includes("CLIPBOARD_TOO_LARGE")) {
+                        showNotice(t("app.noticeClipboardTooLarge"), true);
+                      } else {
+                        showNotice(t("app.noticeSendFailed", { err: errStr }), true);
+                      }
                     }
                   }}
                   onToggleAgent={async () => {
-                    await api.setAgentSendAllowed(dev.device_id, !dev.agent_send_allowed);
-                    refresh();
+                    try {
+                      await api.setAgentSendAllowed(dev.device_id, !dev.agent_send_allowed);
+                      refresh();
+                    } catch (e) {
+                      showNotice(t("app.noticeActionFailed", { err: String(e) }), true);
+                    }
                   }}
                   onReconnect={async () => {
                     try {
@@ -448,13 +1073,17 @@ export default function App() {
                       showNotice(t("app.noticeReconnected", { alias: dev.alias }));
                       refresh();
                     } catch (e) {
-                      showNotice(t("app.noticeReconnectFailed", { err: String(e) }));
+                      showNotice(t("app.noticeReconnectFailed", { err: String(e) }), true);
                     }
                   }}
                   onRevoke={async () => {
-                    await api.revokeDevice(dev.device_id);
-                    showNotice(t("app.noticeRevoked", { alias: dev.alias }));
-                    refresh();
+                    try {
+                      await api.revokeDevice(dev.device_id);
+                      showNotice(t("app.noticeRevoked", { alias: dev.alias }));
+                      refresh();
+                    } catch (e) {
+                      showNotice(t("app.noticeActionFailed", { err: String(e) }), true);
+                    }
                   }}
                 />
               ))}
@@ -483,8 +1112,16 @@ export default function App() {
                 <TransferRow
                   key={row.id}
                   row={row}
-                  onOpen={(p) => api.revealPath(p)}
-                  onCancel={(id) => api.cancelTransfer(id)}
+                  onOpen={(p) => {
+                    api.revealPath(p).catch((e) =>
+                      showNotice(t("app.noticeActionFailed", { err: String(e) }), true)
+                    );
+                  }}
+                  onCancel={(id) => {
+                    api.cancelTransfer(id).catch((e) =>
+                      showNotice(t("app.noticeActionFailed", { err: String(e) }), true)
+                    );
+                  }}
                 />
               ))}
             </div>
@@ -503,27 +1140,7 @@ export default function App() {
         <span>Noise_IK · ChaCha20 · BLAKE3</span>
       </footer>
 
-      {mcpConfirm && (
-        <McpConfirmModal
-          request={mcpConfirm}
-          onRespond={async (allow) => {
-            const id = mcpConfirm.request_id;
-            setMcpConfirm(null);
-            await api.respondMcpConfirm(id, allow);
-          }}
-        />
-      )}
-
-      {sasConfirm && (
-        <SasConfirmModal
-          request={sasConfirm}
-          onRespond={async (allow) => {
-            const id = sasConfirm.request_id;
-            setSasConfirm(null);
-            await api.respondSasConfirm(id, allow);
-          }}
-        />
-      )}
+      {modals}
     </div>
   );
 }

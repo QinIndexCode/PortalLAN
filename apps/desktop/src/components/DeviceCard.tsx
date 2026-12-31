@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Clipboard,
   Monitor,
@@ -46,6 +46,31 @@ export function DeviceCard({
 }: DeviceCardProps) {
   const { t } = useI18n();
   const [menuOpen, setMenuOpen] = useState(false);
+  const [confirmUnpair, setConfirmUnpair] = useState(false);
+  const menuWrapRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!menuOpen) {
+      setConfirmUnpair(false);
+      return;
+    }
+    const onDown = (e: MouseEvent) => {
+      if (menuWrapRef.current && !menuWrapRef.current.contains(e.target as Node)) {
+        setMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [menuOpen]);
 
   const ledColor = device.mcp_active
     ? "var(--led-mcp)"
@@ -122,11 +147,12 @@ export function DeviceCard({
           </div>
         </div>
 
-        <div className="relative flex shrink-0 items-center gap-1">
+        <div ref={menuWrapRef} className="relative flex shrink-0 items-center gap-1">
           <button
             onClick={onPickFiles}
             title={t("device.sendFilesTitle")}
-            className="flex items-center gap-1 rounded-[7px] border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--ink-primary)] transition-colors hover:bg-[var(--bg-tint)]"
+            aria-label={t("device.sendFilesTitle")}
+            className="pl-press flex items-center gap-1 rounded-[7px] border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-tint)]"
           >
             <Send size={12} strokeWidth={1.7} />
             {t("device.sendFiles")}
@@ -135,6 +161,7 @@ export function DeviceCard({
             onClick={onSendClipboard}
             disabled={!device.online}
             title={t("device.sendClipboardTitle")}
+            aria-label={t("device.sendClipboardTitle")}
             className="flex h-7 w-7 items-center justify-center rounded-[7px] border border-[var(--border)] bg-[var(--bg-canvas)] text-[var(--ink-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--ink-primary)] disabled:opacity-40"
           >
             <Clipboard size={13} strokeWidth={1.6} />
@@ -143,14 +170,16 @@ export function DeviceCard({
             onClick={() => setMenuOpen((v) => !v)}
             className="rounded-[7px] p-1.5 text-[var(--ink-secondary)] hover:bg-[var(--bg-tint)]"
             title={t("device.moreActions")}
+            aria-label={t("device.moreActions")}
+            aria-expanded={menuOpen}
           >
             <MoreVertical size={15} strokeWidth={1.6} />
           </button>
 
           {menuOpen && (
             <div
-              className="absolute right-0 top-9 z-30 min-w-[164px] overflow-hidden rounded-[10px] border border-[var(--border-strong)] bg-[var(--bg-surface)] py-1"
-              onMouseLeave={() => setMenuOpen(false)}
+              role="menu"
+              className="pl-menu-enter absolute right-0 top-9 z-30 min-w-[164px] overflow-hidden rounded-[10px] border border-[var(--border-strong)] bg-[var(--bg-surface)] py-1"
             >
               <button
                 onClick={() => {
@@ -162,7 +191,7 @@ export function DeviceCard({
                 <FolderUp size={13} strokeWidth={1.6} />
                 {t("device.sendFolder")}
               </button>
-              {device.agent_send_allowed && (
+              {device.agent_send_allowed && device.device_kind !== "android" && (
                 <button
                   onClick={() => {
                     setMenuOpen(false);
@@ -210,14 +239,19 @@ export function DeviceCard({
               <div className="my-1 border-t border-[var(--border)]" />
               <button
                 onClick={() => {
+                  if (!confirmUnpair) {
+                    setConfirmUnpair(true);
+                    return;
+                  }
+                  setConfirmUnpair(false);
                   setMenuOpen(false);
                   onRevoke();
                 }}
-                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[12px] hover:bg-[var(--bg-tint)]"
+                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[12px] font-medium hover:bg-[var(--bg-tint)]"
                 style={{ color: "var(--led-error)" }}
               >
                 <Unlink size={13} strokeWidth={1.6} />
-                {t("device.unpair")}
+                {confirmUnpair ? t("device.confirmUnpair") : t("device.unpair")}
               </button>
             </div>
           )}

@@ -53,11 +53,19 @@ impl DpapiVault {
                 std::io::Error::last_os_error()
             )));
         }
-        let bytes = unsafe {
-            let slice = std::slice::from_raw_parts(output.pbData, output.cbData as usize);
-            let vec = slice.to_vec();
-            LocalFree(output.pbData as *mut _);
-            vec
+        let bytes = if output.pbData.is_null() || output.cbData == 0 {
+            if !output.pbData.is_null() {
+                unsafe { LocalFree(output.pbData as *mut _) };
+            }
+            Vec::new()
+        } else {
+            unsafe {
+                let slice = std::slice::from_raw_parts_mut(output.pbData, output.cbData as usize);
+                let vec = slice.to_vec();
+                zeroize::Zeroize::zeroize(slice);
+                LocalFree(output.pbData as *mut _);
+                vec
+            }
         };
         Ok(bytes)
     }
@@ -93,11 +101,19 @@ impl DpapiVault {
                 std::io::Error::last_os_error()
             )));
         }
-        let bytes = unsafe {
-            let slice = std::slice::from_raw_parts(output.pbData, output.cbData as usize);
-            let vec = slice.to_vec();
-            LocalFree(output.pbData as *mut _);
-            vec
+        let bytes = if output.pbData.is_null() || output.cbData == 0 {
+            if !output.pbData.is_null() {
+                unsafe { LocalFree(output.pbData as *mut _) };
+            }
+            Vec::new()
+        } else {
+            unsafe {
+                let slice = std::slice::from_raw_parts_mut(output.pbData, output.cbData as usize);
+                let vec = slice.to_vec();
+                zeroize::Zeroize::zeroize(slice);
+                LocalFree(output.pbData as *mut _);
+                vec
+            }
         };
         Ok(bytes)
     }
@@ -109,11 +125,18 @@ impl KeystoreVault for DpapiVault {
         if !self.path.exists() {
             return Ok(None);
         }
-        let cipher = std::fs::read(&self.path)
-            .map_err(|e| CryptoError::Vault(format!("failed reading vault: {e}")))?;
-        let plain = zeroize::Zeroizing::new(Self::unprotect(&cipher)?);
-        let data: SecretVaultData = serde_json::from_slice(&plain)
-            .map_err(|e| CryptoError::Vault(format!("failed parsing vault: {e}")))?;
+        let cipher = std::fs::read(&self.path).map_err(|e| {
+            CryptoError::Vault(format!("failed reading vault ({}): {e}", self.path.display()))
+        })?;
+        let plain = zeroize::Zeroizing::new(Self::unprotect(&cipher).map_err(|e| {
+            CryptoError::Vault(format!(
+                "failed decrypting vault ({}) — ensure the same Windows user profile is active or reset vault: {e}",
+                self.path.display()
+            ))
+        })?);
+        let data: SecretVaultData = serde_json::from_slice(&plain).map_err(|e| {
+            CryptoError::Vault(format!("failed parsing vault ({}): {e}", self.path.display()))
+        })?;
         Ok(Some(data))
     }
 
@@ -127,11 +150,24 @@ impl KeystoreVault for DpapiVault {
                 .map_err(|e| CryptoError::Vault(format!("failed serializing vault: {e}")))?,
         );
         let cipher = Self::protect(&plain)?;
-        let tmp = self.path.with_extension("bin.tmp");
-        std::fs::write(&tmp, &cipher)
-            .map_err(|e| CryptoError::Vault(format!("failed writing vault temp: {e}")))?;
-        std::fs::rename(&tmp, &self.path)
-            .map_err(|e| CryptoError::Vault(format!("failed committing vault: {e}")))?;
+        let fname = self
+            .path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "vault.bin".to_string());
+        let tmp = self.path.with_file_name(format!(
+            "{fname}.tmp.{}.{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        if let Err(e) = std::fs::write(&tmp, &cipher) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(CryptoError::Vault(format!("failed writing vault temp: {e}")));
+        }
+        if let Err(e) = std::fs::rename(&tmp, &self.path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(CryptoError::Vault(format!("failed committing vault: {e}")));
+        }
         Ok(())
     }
 }

@@ -3,10 +3,49 @@ use portallan_crypto::noise::NoiseTransport;
 use portallan_proto::frame::{Frame, FrameType};
 use portallan_proto::{HandshakeMode, MAX_NOISE_RECORD_LEN, NOISE_TAG_LEN};
 use std::sync::Arc;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, Mutex};
+
+fn decrypt_and_decode(
+    transport: &mut NoiseTransport,
+    ciphertext: &[u8],
+) -> Result<Frame, CoreError> {
+    let plain = transport.decrypt(ciphertext).map_err(CoreError::Crypto)?;
+    if plain.len() >= 2 && plain[1] == FrameType::Rekey as u8 {
+        transport.rekey_incoming();
+    }
+    Frame::decode(&plain).map_err(CoreError::Frame)
+}
+
+/// Reads and decrypts a single framed record from `reader`, advancing incoming rekey state on `Rekey`.
+pub(crate) async fn read_single_frame<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    transport: &mut NoiseTransport,
+) -> Result<Frame, CoreError> {
+    let ct = read_raw_record(reader).await?;
+    decrypt_and_decode(transport, &ct)
+}
+
+/// Encodes, encrypts, and writes a single framed record to `writer`, advancing outgoing rekey state on `Rekey`.
+pub(crate) async fn write_single_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    transport: &mut NoiseTransport,
+    frame: &Frame,
+) -> Result<(), CoreError> {
+    let is_rekey = frame.frame_type == FrameType::Rekey;
+    let plain = frame.encode().map_err(CoreError::Frame)?;
+    let ciphertext = transport.encrypt(&plain).map_err(CoreError::Crypto)?;
+    if is_rekey {
+        transport.rekey_outgoing();
+    }
+    let len_prefix = (ciphertext.len() as u16).to_be_bytes();
+    writer.write_all(&len_prefix).await?;
+    writer.write_all(&ciphertext).await?;
+    writer.flush().await?;
+    Ok(())
+}
 
 pub async fn write_handshake_mode(stream: &mut TcpStream, mode: HandshakeMode) -> Result<(), CoreError> {
     stream.write_all(&[mode as u8]).await?;
@@ -123,7 +162,14 @@ pub fn spawn_record_io(
             let is_rekey = frame.frame_type == FrameType::Rekey;
             let plain = match frame.encode() {
                 Ok(p) => p,
-                Err(_) => break,
+                Err(e) => {
+                    tracing::error!(
+                        "dropping unencodable outgoing frame ({:?}, stream_id={}): {e}",
+                        frame.frame_type,
+                        frame.stream_id
+                    );
+                    continue;
+                }
             };
             let (ciphertext, auto_rekey) = {
                 let mut tr = t_write.lock().await;
@@ -176,25 +222,14 @@ pub fn spawn_record_io(
                     break;
                 }
             };
-            let plain = {
+            let frame = {
                 let mut tr = t_read.lock().await;
-                let p = match tr.decrypt(&ct) {
-                    Ok(p) => p,
+                match decrypt_and_decode(&mut tr, &ct) {
+                    Ok(f) => f,
                     Err(e) => {
-                        let _ = incoming_tx.send(Err(CoreError::Crypto(e))).await;
+                        let _ = incoming_tx.send(Err(e)).await;
                         break;
                     }
-                };
-                if p.len() >= 2 && p[1] == FrameType::Rekey as u8 {
-                    tr.rekey_incoming();
-                }
-                p
-            };
-            let frame = match Frame::decode(&plain) {
-                Ok(f) => f,
-                Err(e) => {
-                    let _ = incoming_tx.send(Err(CoreError::Frame(e))).await;
-                    break;
                 }
             };
             if incoming_tx.send(Ok(frame)).await.is_err() {

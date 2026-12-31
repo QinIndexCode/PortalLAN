@@ -4,9 +4,11 @@ import android.content.Context
 import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import androidx.core.util.AtomicFile
 import dev.portallan.ffi.AndroidKeystoreBridge
 import dev.portallan.ffi.FfiException
 import java.io.File
+import java.io.FileOutputStream
 import java.security.KeyStore
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -20,6 +22,7 @@ import javax.crypto.spec.GCMParameterSpec
  */
 class AndroidKeystoreVault(context: Context) : AndroidKeystoreBridge {
     private val vaultFile = File(context.noBackupFilesDir, "portallan_vault.enc")
+    private val ioLock = Any()
 
     companion object {
         private const val KEYSTORE_PROVIDER = "AndroidKeyStore"
@@ -27,6 +30,18 @@ class AndroidKeystoreVault(context: Context) : AndroidKeystoreBridge {
         private const val CIPHER_TRANSFORM = "AES/GCM/NoPadding"
         private const val GCM_TAG_BITS = 128
         private const val IV_LEN = 12
+        private const val VAULT_FILE_NAME = "portallan_vault.enc"
+
+        fun resetVault(context: Context) {
+            runCatching {
+                val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
+                ks.deleteEntry(KEY_ALIAS)
+            }
+            val dir = context.noBackupFilesDir
+            File(dir, VAULT_FILE_NAME).delete()
+            File(dir, "$VAULT_FILE_NAME.bak").delete()
+            File(dir, "$VAULT_FILE_NAME.new").delete()
+        }
     }
 
     private fun getOrCreateMasterKey(): SecretKey {
@@ -53,45 +68,68 @@ class AndroidKeystoreVault(context: Context) : AndroidKeystoreBridge {
             try {
                 generate(strongBox = true)
             } catch (_: Exception) {
+                runCatching { ks.deleteEntry(KEY_ALIAS) }
                 generate(strongBox = false)
             }
         } else {
             generate(strongBox = false)
         }
-        return ks.getKey(KEY_ALIAS, null) as SecretKey
+        return ks.getKey(KEY_ALIAS, null) as? SecretKey
+            ?: throw IllegalStateException("AndroidKeyStore did not return generated master key")
     }
 
-    override fun loadWrappedVault(): ByteArray? {
-        if (!vaultFile.exists()) return null
-        val blob = vaultFile.readBytes()
-        if (blob.size <= IV_LEN) return null
-        val iv = blob.copyOfRange(0, IV_LEN)
-        val ciphertext = blob.copyOfRange(IV_LEN, blob.size)
-        val cipher = Cipher.getInstance(CIPHER_TRANSFORM).apply {
-            init(Cipher.DECRYPT_MODE, getOrCreateMasterKey(), GCMParameterSpec(GCM_TAG_BITS, iv))
+    override fun loadWrappedVault(): ByteArray? = synchronized(ioLock) {
+        val atomicFile = AtomicFile(vaultFile)
+        if (!vaultFile.exists() && !File(vaultFile.parentFile, "${vaultFile.name}.bak").exists()) {
+            return null
         }
-        return cipher.doFinal(ciphertext)
+        try {
+            val blob = atomicFile.readFully()
+            if (blob.size <= IV_LEN) {
+                throw FfiException.Core(
+                    "Vault file is truncated or corrupted (${blob.size} bytes). Refusing to overwrite paired identity."
+                )
+            }
+            val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
+            val key = (ks.getKey(KEY_ALIAS, null) as? SecretKey)
+                ?: throw FfiException.Core(
+                    "Keystore master key is missing or was invalidated while vault file exists."
+                )
+            val iv = blob.copyOfRange(0, IV_LEN)
+            val ciphertext = blob.copyOfRange(IV_LEN, blob.size)
+            val cipher = Cipher.getInstance(CIPHER_TRANSFORM).apply {
+                init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
+            }
+            return cipher.doFinal(ciphertext)
+        } catch (e: FfiException) {
+            throw e
+        } catch (e: Exception) {
+            throw FfiException.Core("Keystore unwrap failed (${e.javaClass.simpleName}): ${e.message}")
+        }
     }
 
-    override fun saveWrappedVault(data: ByteArray) {
+    override fun saveWrappedVault(data: ByteArray) = synchronized(ioLock) {
+        val parent = vaultFile.parentFile ?: throw FfiException.Core("Missing vault parent dir")
+        parent.mkdirs()
+        val atomicFile = AtomicFile(vaultFile)
+        var fos: FileOutputStream? = null
         try {
             val cipher = Cipher.getInstance(CIPHER_TRANSFORM).apply {
                 init(Cipher.ENCRYPT_MODE, getOrCreateMasterKey())
             }
             val iv = cipher.iv
             val ciphertext = cipher.doFinal(data)
-            val tmp = File(vaultFile.parentFile, "${vaultFile.name}.tmp")
-            tmp.outputStream().use { out ->
-                out.write(iv)
-                out.write(ciphertext)
-                out.flush()
-            }
-            if (!tmp.renameTo(vaultFile)) {
-                tmp.copyTo(vaultFile, overwrite = true)
-                tmp.delete()
-            }
+            fos = atomicFile.startWrite()
+            fos.write(iv)
+            fos.write(ciphertext)
+            fos.flush()
+            atomicFile.finishWrite(fos)
+            fos = null
         } catch (e: Exception) {
-            throw FfiException.Core("Keystore wrap failed: ${e.message}")
+            if (fos != null) {
+                atomicFile.failWrite(fos)
+            }
+            throw FfiException.Core("Keystore wrap failed (${e.javaClass.simpleName}): ${e.message}")
         }
     }
 }

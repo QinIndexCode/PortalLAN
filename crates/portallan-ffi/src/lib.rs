@@ -117,8 +117,14 @@ pub struct FfiEvent {
 /// wrapping the Rust SecretVaultData envelope inside `noBackupFilesDir`.
 #[uniffi::export(callback_interface)]
 pub trait AndroidKeystoreBridge: Send + Sync {
-    fn load_wrapped_vault(&self) -> Option<Vec<u8>>;
+    fn load_wrapped_vault(&self) -> Result<Option<Vec<u8>>, FfiError>;
     fn save_wrapped_vault(&self, data: Vec<u8>) -> Result<(), FfiError>;
+}
+
+/// Implemented in Kotlin to prompt the user to verify the 6-digit SAS code during manual pairing.
+#[uniffi::export(callback_interface)]
+pub trait SasConfirmCallback: Send + Sync {
+    fn confirm_sas(&self, sas_code: String, peer_label: String) -> bool;
 }
 
 /// Implemented in Kotlin using `StorageManager.getAllocatableBytes` (fallback `StatFs.availableBytes`).
@@ -145,7 +151,11 @@ struct BridgedVault {
 
 impl KeystoreVault for BridgedVault {
     fn load(&self) -> Result<Option<SecretVaultData>, CryptoError> {
-        let Some(raw) = self.bridge.load_wrapped_vault() else {
+        let Some(raw) = self
+            .bridge
+            .load_wrapped_vault()
+            .map_err(|e| CryptoError::Vault(format!("keystore load failed: {e}")))?
+        else {
             return Ok(None);
         };
         let parsed: SecretVaultData = serde_json::from_slice(&raw)
@@ -212,7 +222,15 @@ impl AsyncRead for CallbackAsyncReader {
             return Poll::Ready(Ok(()));
         }
         let max_len = buf.remaining().max(1).min(64 * 1024) as u32;
-        match self.reader.read_chunk(max_len) {
+        let is_mt = tokio::runtime::Handle::try_current()
+            .map(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+            .unwrap_or(false);
+        let chunk_res = if is_mt {
+            tokio::task::block_in_place(|| self.reader.read_chunk(max_len))
+        } else {
+            self.reader.read_chunk(max_len)
+        };
+        match chunk_res {
             Ok(chunk) if chunk.is_empty() => {
                 self.eof = true;
                 Poll::Ready(Ok(()))
@@ -345,7 +363,7 @@ impl PortalLanClient {
         event_sink: Option<Box<dyn AndroidEventSink>>,
     ) -> Result<Arc<Self>, FfiError> {
         let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(4)
             .enable_all()
             .build()
             .map_err(|e| FfiError::Core { msg: e.to_string() })?;
@@ -383,9 +401,35 @@ impl PortalLanClient {
         let event_queue = Arc::new(Mutex::new(Vec::<FfiEvent>::new()));
         let eq_bg = event_queue.clone();
         let mut rx = node.subscribe();
-        let sink_arc: Option<Arc<Box<dyn AndroidEventSink>>> = event_sink.map(Arc::new);
+        let has_sink = event_sink.is_some();
+        let sink_lanes = event_sink.map(|sink| {
+            let sink = Arc::new(sink);
+            let sink_fast = sink.clone();
+            let (fast_tx, mut fast_rx) = tokio::sync::mpsc::channel::<FfiEvent>(64);
+            let _ = std::thread::Builder::new()
+                .name("portallan-event-fast".into())
+                .spawn(move || {
+                    while let Some(ev) = fast_rx.blocking_recv() {
+                        sink_fast.on_event(ev);
+                    }
+                });
+            let (file_tx, mut file_rx) = tokio::sync::mpsc::unbounded_channel::<FfiEvent>();
+            let _ = std::thread::Builder::new()
+                .name("portallan-event-file".into())
+                .spawn(move || {
+                    while let Some(ev) = file_rx.blocking_recv() {
+                        sink.on_event(ev);
+                    }
+                });
+            (fast_tx, file_tx)
+        });
         rt.spawn(async move {
-            while let Ok(ev) = rx.recv().await {
+            loop {
+                let ev = match rx.recv().await {
+                    Ok(ev) => ev,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                };
                 let ffi_ev = match ev {
                     NodeEvent::PeerConnected { device_id } => FfiEvent {
                         kind: "peer_connected".into(),
@@ -452,14 +496,19 @@ impl PortalLanClient {
                         as_clipboard: false,
                     },
                 };
-                if let Some(ref s) = sink_arc {
-                    s.on_event(ffi_ev.clone());
+                if let Some((ref fast_tx, ref file_tx)) = sink_lanes {
+                    if ffi_ev.kind == "file_received" {
+                        let _ = file_tx.send(ffi_ev);
+                    } else if ffi_ev.kind != "rekey_completed" {
+                        let _ = fast_tx.try_send(ffi_ev);
+                    }
+                } else if !has_sink {
+                    let mut q = eq_bg.lock().unwrap_or_else(|e| e.into_inner());
+                    if q.len() >= 128 {
+                        q.remove(0);
+                    }
+                    q.push(ffi_ev);
                 }
-                let mut q = eq_bg.lock().unwrap();
-                if q.len() >= 128 {
-                    q.remove(0);
-                }
-                q.push(ffi_ev);
             }
         });
 
@@ -536,6 +585,22 @@ impl PortalLanClient {
         Ok(record_to_ffi(rec, online))
     }
 
+    pub fn set_sas_verifier(&self, verifier: Option<Box<dyn SasConfirmCallback>>) {
+        let mapped = verifier.map(|cb| {
+            let cb = Arc::new(cb);
+            let verifier_fn: portallan_core::engine::SasVerifier = Arc::new(move |sas, peer_label| {
+                let cb2 = cb.clone();
+                Box::pin(async move {
+                    tokio::task::spawn_blocking(move || cb2.confirm_sas(sas, peer_label))
+                        .await
+                        .unwrap_or(false)
+                })
+            });
+            verifier_fn
+        });
+        self.rt.block_on(self.node.set_sas_verifier(mapped));
+    }
+
     pub fn pair_via_manual_sas(&self, addr: String, confirm: bool) -> Result<String, FfiError> {
         let sock: SocketAddr = addr
             .parse()
@@ -547,8 +612,39 @@ impl PortalLanClient {
         Ok(format!("{}|{sas}", rec.alias))
     }
 
+    pub fn pair_via_manual_sas_interactive(
+        &self,
+        addr: String,
+        callback: Box<dyn SasConfirmCallback>,
+    ) -> Result<FfiDeviceInfo, FfiError> {
+        let sock: SocketAddr = addr
+            .parse()
+            .map_err(|_| FfiError::Core { msg: "invalid IP:Port".into() })?;
+        let cb = Arc::new(callback);
+        let (rec, _sas) = self
+            .rt
+            .block_on(self.node.pair_via_sas_async(sock, move |sas, peer_label| {
+                let cb2 = cb.clone();
+                async move {
+                    tokio::task::spawn_blocking(move || cb2.confirm_sas(sas, peer_label))
+                        .await
+                        .unwrap_or(false)
+                }
+            }))
+            .map_err(|e| FfiError::Core { msg: e.to_string() })?;
+        let online = self.rt.block_on(self.node.is_peer_online(&rec.device_id));
+        Ok(record_to_ffi(rec, online))
+    }
+
     pub fn connect_paired(&self, peer_device_id: String, override_addr: Option<String>) -> Result<(), FfiError> {
-        let addr = override_addr.and_then(|s| s.parse().ok());
+        let addr = match override_addr {
+            Some(s) if !s.trim().is_empty() => Some(
+                s.trim()
+                    .parse()
+                    .map_err(|_| FfiError::Core { msg: "invalid IP:Port".into() })?,
+            ),
+            _ => None,
+        };
         self.rt
             .block_on(self.node.connect_paired(&peer_device_id, addr))
             .map_err(|e| FfiError::Core { msg: e.to_string() })
@@ -635,6 +731,11 @@ impl PortalLanClient {
     ) -> Result<FfiSendResult, FfiError> {
         #[cfg(unix)]
         {
+            if fd < 0 {
+                return Err(FfiError::Core {
+                    msg: format!("invalid file descriptor: {fd}"),
+                });
+            }
             use std::os::unix::io::FromRawFd;
             let file = unsafe { std::fs::File::from_raw_fd(fd) };
             let item = SendItem {
@@ -756,7 +857,7 @@ impl PortalLanClient {
     }
 
     pub fn start_local_mcp(&self, preferred_port: u16, whitelist_dirs: Vec<String>) -> Result<FfiMcpInfo, FfiError> {
-        let mut h_guard = self.mcp_handle.lock().unwrap();
+        let mut h_guard = self.mcp_handle.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = h_guard.as_ref() {
             return Ok(FfiMcpInfo {
                 url: existing.url(),
@@ -764,6 +865,7 @@ impl PortalLanClient {
                 config_path: existing.config_path.display().to_string(),
             });
         }
+        // Fail-closed for non-whitelisted paths on Android until an interactive MCP prompt UI exists.
         let policy = GuardPolicy {
             whitelist: whitelist_dirs.into_iter().map(PathBuf::from).collect(),
             portallan_config_root: Some(self.config_dir.clone()),
@@ -780,20 +882,20 @@ impl PortalLanClient {
             token: handle.token.clone(),
             config_path: handle.config_path.display().to_string(),
         };
-        *self.mcp_state.lock().unwrap() = Some(state);
+        *self.mcp_state.lock().unwrap_or_else(|e| e.into_inner()) = Some(state);
         *h_guard = Some(handle);
         Ok(info)
     }
 
     pub fn stop_local_mcp(&self) {
-        if let Some(h) = self.mcp_handle.lock().unwrap().take() {
+        if let Some(h) = self.mcp_handle.lock().unwrap_or_else(|e| e.into_inner()).take() {
             h.shutdown();
         }
-        *self.mcp_state.lock().unwrap() = None;
+        *self.mcp_state.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     pub fn drain_events(&self) -> Vec<FfiEvent> {
-        let mut q = self.event_queue.lock().unwrap();
+        let mut q = self.event_queue.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *q)
     }
 }

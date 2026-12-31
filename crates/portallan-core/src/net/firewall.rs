@@ -1,11 +1,25 @@
 use std::path::Path;
 
-/// Builds the explicit Windows Defender Firewall command scoped to the executable path
-/// and Private/Domain profiles (never opens arbitrary ports globally on Public Wi-Fi).
+/// Builds the explicit Windows Defender Firewall command (PowerShell-safe `;` separator)
+/// scoped to the executable path and Private/Domain profiles.
 pub fn windows_firewall_allow_command(exe_path: &Path, tcp_port: u16, udp_port: u16) -> String {
-    let exe = exe_path.display();
+    let raw = exe_path.to_string_lossy();
+    let exe_clean: String = raw
+        .chars()
+        .filter(|c| !matches!(c, '\0' | '\r' | '\n' | '"'))
+        .collect();
+    let exe_ps = exe_clean.replace('\'', "''");
+    let tcp_ports = if tcp_port == portallan_proto::DEFAULT_TCP_PORT {
+        format!(
+            "{}-{}",
+            portallan_proto::TCP_PORT_FALLBACK_RANGE.start(),
+            portallan_proto::TCP_PORT_FALLBACK_RANGE.end()
+        )
+    } else {
+        tcp_port.to_string()
+    };
     format!(
-        "netsh advfirewall firewall add rule name=\"PortalLAN TCP\" dir=in action=allow program=\"{exe}\" protocol=TCP localport={tcp_port} profile=private,domain && netsh advfirewall firewall add rule name=\"PortalLAN UDP\" dir=in action=allow program=\"{exe}\" protocol=UDP localport={udp_port} profile=private,domain"
+        "netsh advfirewall firewall add rule name=\"PortalLAN TCP\" dir=in action=allow 'program={exe_ps}' protocol=TCP localport={tcp_ports} profile=private,domain; netsh advfirewall firewall add rule name=\"PortalLAN UDP\" dir=in action=allow 'program={exe_ps}' protocol=UDP localport={udp_port} profile=private,domain"
     )
 }
 

@@ -2,12 +2,15 @@ use std::path::{Component, Path, PathBuf};
 use thiserror::Error;
 
 const WINDOWS_RESERVED: &[&str] = &[
-    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "COM1", "COM2", "COM3", "COM4", "COM5",
+    "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8",
+    "LPT9",
 ];
 
-const MAX_RELATIVE_PATH_CHARS: usize = 220;
+const MAX_RELATIVE_PATH_CHARS: usize = 180;
 const MAX_SEGMENT_CHARS: usize = 200;
+/// NTFS caps a filename segment at 255 UTF-16 code units; reserve 15 units for collision suffixes.
+const MAX_SEGMENT_UTF16_UNITS: usize = 240;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum PathError {
@@ -93,7 +96,13 @@ pub fn sanitize_relative_path(raw: &str) -> Result<PathBuf, PathError> {
         let mut shortened = PathBuf::new();
         let mut total = short_file.chars().count();
         for seg in clean_segments {
-            let truncated: String = seg.chars().take(24).collect();
+            let mut truncated: String = seg.chars().take(24).collect();
+            while truncated.ends_with('.') || truncated.ends_with(' ') {
+                truncated.pop();
+            }
+            if truncated.is_empty() || truncated == "." || truncated == ".." {
+                continue;
+            }
             let add = truncated.chars().count() + 1;
             if total + add <= MAX_RELATIVE_PATH_CHARS {
                 shortened.push(truncated);
@@ -105,6 +114,17 @@ pub fn sanitize_relative_path(raw: &str) -> Result<PathBuf, PathError> {
     }
 
     Ok(out)
+}
+
+/// Returns true when the first normal path segment targets the reserved `agent-inbox`
+/// directory (ASCII case-insensitive, ignoring trailing dots/spaces).
+pub fn is_reserved_agent_inbox_segment(path: &Path) -> bool {
+    let Some(Component::Normal(first)) = path.components().next() else {
+        return false;
+    };
+    let s = first.to_string_lossy();
+    let trimmed = s.trim_end_matches(|c| c == '.' || c == ' ');
+    trimmed.eq_ignore_ascii_case("agent-inbox")
 }
 
 /// Ensures `candidate` stays strictly within `root` (component-level check, never naive string prefix).
@@ -124,6 +144,13 @@ pub fn is_within_root(root: &Path, candidate: &Path) -> bool {
 fn sanitize_segment(seg: &str) -> String {
     let mut out = String::with_capacity(seg.len());
     for ch in seg.chars() {
+        // Strip Unicode BiDi override/isolate controls that enable extension spoofing in Explorer.
+        if matches!(
+            ch,
+            '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        ) {
+            continue;
+        }
         let forbidden = matches!(
             ch,
             '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' | '\x00'..='\x1f' | '\x7f'
@@ -153,15 +180,41 @@ fn sanitize_segment(seg: &str) -> String {
         out = format!("_{out}");
     }
 
-    if out.chars().count() > MAX_SEGMENT_CHARS {
+    if out.chars().count() > MAX_SEGMENT_CHARS || out.encode_utf16().count() > MAX_SEGMENT_UTF16_UNITS
+    {
         let (stem, ext) = split_stem_ext(&out);
         let ext_len = ext.chars().count().min(20);
         let keep_ext: String = ext.chars().take(ext_len).collect();
-        let keep_stem_len = MAX_SEGMENT_CHARS.saturating_sub(keep_ext.chars().count());
-        let keep_stem: String = stem.chars().take(keep_stem_len).collect();
-        out = format!("{keep_stem}{keep_ext}");
+        let keep_ext_utf16 = keep_ext.encode_utf16().count().min(MAX_SEGMENT_UTF16_UNITS);
+        let keep_ext_str = truncate_utf16(&keep_ext, keep_ext_utf16);
+        let max_stem_chars = MAX_SEGMENT_CHARS.saturating_sub(keep_ext_str.chars().count());
+        let max_stem_utf16 = MAX_SEGMENT_UTF16_UNITS.saturating_sub(keep_ext_str.encode_utf16().count());
+        let stem_by_chars: String = stem.chars().take(max_stem_chars).collect();
+        let keep_stem = truncate_utf16(&stem_by_chars, max_stem_utf16);
+        out = format!("{keep_stem}{keep_ext_str}");
+        while out.ends_with('.') || out.ends_with(' ') {
+            out.pop();
+        }
+        if out.is_empty() {
+            out = "_".to_string();
+        }
     }
     out
+}
+
+/// Truncates `s` on a UTF-8 char boundary so its UTF-16 encoding does not exceed `max_units`.
+pub fn truncate_utf16(s: &str, max_units: usize) -> &str {
+    let mut used = 0usize;
+    let mut end = 0usize;
+    for (idx, ch) in s.char_indices() {
+        let need = ch.len_utf16();
+        if used + need > max_units {
+            break;
+        }
+        used += need;
+        end = idx + ch.len_utf8();
+    }
+    &s[..end]
 }
 
 fn split_stem_ext(name: &str) -> (&str, &str) {
@@ -250,5 +303,47 @@ mod tests {
         assert!(!is_within_root(Path::new("C:\\Docs"), Path::new("C:\\DocsSecret\\a.txt")));
         assert!(is_within_root(Path::new("C:\\Docs"), Path::new("C:\\Docs\\a.txt")));
         assert!(!is_within_root(Path::new("C:\\Docs"), Path::new("C:\\Docs")));
+    }
+
+    #[test]
+    fn enforces_utf16_limit_bidi_and_console_reserved_names() {
+        assert_eq!(sanitize_relative_path("CONIN$").unwrap(), PathBuf::from("_CONIN$"));
+        assert_eq!(sanitize_relative_path("CONOUT$.txt").unwrap(), PathBuf::from("_CONOUT$.txt"));
+
+        let spoof = "report\u{202E}fdp.exe";
+        let cleaned = sanitize_relative_path(spoof).unwrap();
+        assert!(!cleaned.to_string_lossy().contains('\u{202E}'));
+        assert_eq!(cleaned, PathBuf::from("reportfdp.exe"));
+
+        // 150 emoji = 150 chars but 300 UTF-16 code units -> must clamp to <= 240 UTF-16 units.
+        let emojis = format!("{}.png", "😀".repeat(150));
+        let safe_emoji = sanitize_relative_path(&emojis).unwrap();
+        let seg = safe_emoji.to_string_lossy();
+        assert!(seg.encode_utf16().count() <= MAX_SEGMENT_UTF16_UNITS);
+        assert!(seg.ends_with(".png"));
+    }
+
+    #[test]
+    fn truncated_segments_strip_trailing_dots_and_spaces_and_detect_agent_inbox() {
+        let long_dot = format!(
+            "{}/{}/{}/{}/{}/{}/{}/{}/file.txt",
+            "aaaaaaaaaaaaaaaaaaaaaaa..txt",
+            "bbbbbbbbbbbbbbbbbbbbbbb .txt",
+            "cccccccccccccccccccccccccccc",
+            "dddddddddddddddddddddddddddd",
+            "eeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "ffffffffffffffffffffffffffff",
+            "gggggggggggggggggggggggggggg",
+            "hhhhhhhhhhhhhhhhhhhhhhhhhhhh",
+        );
+        let cleaned = sanitize_relative_path(&long_dot).unwrap();
+        for comp in cleaned.components() {
+            let s = comp.as_os_str().to_string_lossy();
+            assert!(!s.ends_with('.') && !s.ends_with(' '), "bad segment: {s:?}");
+        }
+        assert!(is_reserved_agent_inbox_segment(Path::new("agent-inbox/a.txt")));
+        assert!(is_reserved_agent_inbox_segment(Path::new("AGENT-INBOX/a.txt")));
+        assert!(is_reserved_agent_inbox_segment(Path::new("Agent-Inbox")));
+        assert!(!is_reserved_agent_inbox_segment(Path::new("my-agent-inbox/a.txt")));
     }
 }

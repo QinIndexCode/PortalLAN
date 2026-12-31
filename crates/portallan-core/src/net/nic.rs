@@ -35,7 +35,13 @@ pub fn is_virtual_name(name: &str) -> bool {
 }
 
 pub fn is_usable_lan_ipv4(ip: Ipv4Addr) -> bool {
-    !ip.is_loopback() && !ip.is_link_local() && !ip.is_unspecified() && !ip.is_multicast()
+    let oct = ip.octets();
+    let is_fake_ip_bench = oct[0] == 198 && (oct[1] == 18 || oct[1] == 19);
+    !ip.is_loopback()
+        && !ip.is_link_local()
+        && !ip.is_unspecified()
+        && !ip.is_multicast()
+        && !is_fake_ip_bench
 }
 
 /// Enumerates candidate LAN IPv4 addresses sorted with physical Ethernet/Wi-Fi adapters first.
@@ -189,5 +195,13 @@ mod tests {
         assert!(is_virtual_name("Wintun Userspace Tunnel"));
         assert!(!is_virtual_name("Realtek Gaming 2.5GbE Family Controller"));
         assert!(!is_virtual_name("Intel(R) Wi-Fi 6 AX201"));
+    }
+
+    #[test]
+    fn rejects_tun_fake_ip_subnet() {
+        assert!(!is_usable_lan_ipv4(Ipv4Addr::new(198, 18, 0, 1)));
+        assert!(!is_usable_lan_ipv4(Ipv4Addr::new(198, 19, 255, 254)));
+        assert!(is_usable_lan_ipv4(Ipv4Addr::new(192, 168, 1, 10)));
+        assert!(is_usable_lan_ipv4(Ipv4Addr::new(10, 0, 0, 5)));
     }
 }

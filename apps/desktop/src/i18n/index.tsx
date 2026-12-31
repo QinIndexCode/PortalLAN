@@ -1,36 +1,33 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import { emit, listen } from "@tauri-apps/api/event";
-import { en, type TranslationDict, type TranslationKey } from "./locales/en";
-import { zhCN } from "./locales/zh-CN";
+import { api } from "../lib/api";
+import {
+  DEFAULT_LOCALE,
+  FALLBACK_MESSAGES,
+  LOCALE_REGISTRY,
+  type LocaleCode,
+  type LocaleDefinition,
+  type TranslationDict,
+  type TranslationKey,
+} from "./messages";
 
-export interface LocaleDefinition {
-  code: string;
-  nativeName: string;
-  messages: TranslationDict;
-}
-
-/**
- * Single registry for desktop UI languages.
- * To add a new language:
- * 1. Create `src/i18n/locales/<code>.ts` exporting an object typed `TranslationDict`.
- * 2. Append one entry below.
- */
-export const LOCALE_REGISTRY: readonly LocaleDefinition[] = [
-  { code: "en", nativeName: "English", messages: en },
-  { code: "zh-CN", nativeName: "简体中文", messages: zhCN },
-];
-
-export type LocaleCode = (typeof LOCALE_REGISTRY)[number]["code"];
+export {
+  LOCALE_REGISTRY,
+  type LocaleCode,
+  type LocaleDefinition,
+  type TranslationDict,
+  type TranslationKey,
+};
 
 const STORAGE_KEY = "portallan.locale";
 
 function normalizeLocale(raw: string | null | undefined): string {
-  if (!raw) return "en";
+  if (!raw) return DEFAULT_LOCALE;
   const exact = LOCALE_REGISTRY.find((l) => l.code.toLowerCase() === raw.toLowerCase());
   if (exact) return exact.code;
   const prefix = raw.toLowerCase().split("-")[0];
   const partial = LOCALE_REGISTRY.find((l) => l.code.toLowerCase().startsWith(prefix));
-  return partial ? partial.code : "en";
+  return partial ? partial.code : DEFAULT_LOCALE;
 }
 
 function detectInitialLocale(): string {
@@ -64,9 +61,11 @@ export function I18nProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     document.documentElement.lang = locale;
+    api.setLocale(locale).catch(() => {});
   }, [locale]);
 
   useEffect(() => {
+    let cancelled = false;
     const onStorage = (e: StorageEvent) => {
       if (e.key === STORAGE_KEY && e.newValue) {
         setLocaleState(normalizeLocale(e.newValue));
@@ -81,11 +80,13 @@ export function I18nProvider({ children }: { children: React.ReactNode }) {
       }
     })
       .then((fn) => {
-        unlisten = fn;
+        if (cancelled) fn();
+        else unlisten = fn;
       })
       .catch(() => {});
 
     return () => {
+      cancelled = true;
       window.removeEventListener("storage", onStorage);
       if (unlisten) unlisten();
     };
@@ -105,7 +106,7 @@ export function I18nProvider({ children }: { children: React.ReactNode }) {
   const t = useCallback(
     (key: TranslationKey, vars?: Record<string, string | number>) => {
       const def = LOCALE_REGISTRY.find((l) => l.code === locale);
-      const raw = def?.messages[key] ?? en[key] ?? key;
+      const raw = def?.messages[key] ?? FALLBACK_MESSAGES[key] ?? key;
       return interpolate(raw, vars);
     },
     [locale]

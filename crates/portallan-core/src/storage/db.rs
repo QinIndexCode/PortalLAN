@@ -33,7 +33,12 @@ impl ReceivePolicy {
         match s {
             "auto" => Self::Auto,
             "reject" => Self::Reject,
-            _ => Self::Ask,
+            "ask" => Self::Ask,
+            unknown => {
+                // Fail closed to Ask on corrupted/unknown DB values rather than silently auto-accepting.
+                tracing::warn!("unknown receive_policy value {unknown:?}; failing closed to ask");
+                Self::Ask
+            }
         }
     }
 }
@@ -124,6 +129,7 @@ impl StateDb {
         let conn = self.conn.lock().unwrap();
         conn.execute_batch(
             "
+            PRAGMA busy_timeout = 5000;
             PRAGMA journal_mode = WAL;
             CREATE TABLE IF NOT EXISTS paired_devices (
                 device_id TEXT PRIMARY KEY,
@@ -198,6 +204,8 @@ impl StateDb {
                 device_kind = excluded.device_kind,
                 last_addr = COALESCE(excluded.last_addr, paired_devices.last_addr),
                 last_seen_unix = excluded.last_seen_unix,
+                receive_policy = CASE WHEN paired_devices.revoked = 1 THEN excluded.receive_policy ELSE paired_devices.receive_policy END,
+                agent_send_allowed = CASE WHEN paired_devices.revoked = 1 THEN excluded.agent_send_allowed ELSE paired_devices.agent_send_allowed END,
                 revoked = excluded.revoked",
             params![
                 rec.device_id,
@@ -251,6 +259,15 @@ impl StateDb {
         conn.execute(
             "UPDATE paired_devices SET last_addr = ?2, last_seen_unix = ?3 WHERE device_id = ?1",
             params![device_id, addr, seen_unix],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_last_seen(&self, device_id: &str, seen_unix: i64) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE paired_devices SET last_seen_unix = ?2 WHERE device_id = ?1",
+            params![device_id, seen_unix],
         )?;
         Ok(())
     }
@@ -428,6 +445,62 @@ impl StateDb {
         Ok(())
     }
 
+    pub fn peek_active_pending_for_peer(
+        &self,
+        peer_device_id: &str,
+        now_ts: i64,
+    ) -> Result<Vec<PendingTransferRecord>, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM pending_queue WHERE expires_at_unix <= ?1",
+            params![now_ts],
+        )?;
+        let mut stmt = conn.prepare(
+            "SELECT id, peer_device_id, local_path, rel_path, destination, source, created_at_unix, expires_at_unix
+             FROM pending_queue
+             WHERE peer_device_id = ?1 AND expires_at_unix > ?2
+             ORDER BY created_at_unix ASC",
+        )?;
+        let items: Vec<PendingTransferRecord> = stmt
+            .query_map(params![peer_device_id, now_ts], |r| {
+                let dest_s: String = r.get(4)?;
+                let src_s: String = r.get(5)?;
+                Ok(PendingTransferRecord {
+                    id: r.get(0)?,
+                    peer_device_id: r.get(1)?,
+                    local_path: r.get(2)?,
+                    rel_path: r.get(3)?,
+                    destination: if dest_s == "agent_inbox" {
+                        ReceiveDestination::AgentInbox
+                    } else {
+                        ReceiveDestination::Default
+                    },
+                    source: if src_s == "mcp" {
+                        TransferSource::Mcp
+                    } else {
+                        TransferSource::User
+                    },
+                    created_at_unix: r.get(6)?,
+                    expires_at_unix: r.get(7)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(items)
+    }
+
+    pub fn delete_pending_ids(&self, ids: &[String]) -> Result<usize, rusqlite::Error> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.conn.lock().unwrap();
+        let mut removed = 0usize;
+        let mut stmt = conn.prepare("DELETE FROM pending_queue WHERE id = ?1")?;
+        for id in ids {
+            removed += stmt.execute(params![id])?;
+        }
+        Ok(removed)
+    }
+
     pub fn take_active_pending_for_peer(
         &self,
         peer_device_id: &str,
@@ -441,7 +514,8 @@ impl StateDb {
         )?;
         let mut stmt = conn.prepare(
             "SELECT id, peer_device_id, local_path, rel_path, destination, source, created_at_unix, expires_at_unix
-             FROM pending_queue WHERE peer_device_id = ?1 AND expires_at_unix > ?2",
+             FROM pending_queue WHERE peer_device_id = ?1 AND expires_at_unix > ?2
+             ORDER BY created_at_unix ASC",
         )?;
         let items: Vec<PendingTransferRecord> = stmt
             .query_map(params![peer_device_id, now_ts], |r| {
@@ -594,10 +668,16 @@ impl StateDb {
 
 fn row_to_paired_device(r: &rusqlite::Row<'_>) -> rusqlite::Result<PairedDeviceRecord> {
     let pk_vec: Vec<u8> = r.get(1)?;
-    let mut static_pk = [0u8; 32];
-    if pk_vec.len() == 32 {
-        static_pk.copy_from_slice(&pk_vec);
-    }
+    let static_pk: [u8; 32] = pk_vec.try_into().map_err(|v: Vec<u8>| {
+        rusqlite::Error::FromSqlConversionFailure(
+            1,
+            rusqlite::types::Type::Blob,
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("corrupt static_pk length: expected 32, got {}", v.len()),
+            )),
+        )
+    })?;
     let kind_s: String = r.get(3)?;
     let device_kind = match kind_s.as_str() {
         "windows" => DeviceKind::Windows,

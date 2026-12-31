@@ -2,6 +2,26 @@
 
 All notable changes to PortalLAN are documented in this file.
 
+## [1.1.0] - 2026-12-31
+
+### Added
+- **Temporary LAN Android APK sharing**: fetch the latest official APK from GitHub Releases (HTTPS host allowlist, `PK\x03\x04` check, `SHA-256` verification against `asset.digest` / `SHA256SUMS.txt`) or pick a local `.apk`, served over a 256-bit random-token ephemeral URL with a 3-minute TTL and a smooth accordion install guide.
+- **Auto-update & peer version check**: quiet startup check (`5s` delay, `24h` interval, `ETag` caching), manual check, 3-option prompt (*Update now* / *Remind later* / *Ignore version*), reset ignored version, and `HelloMsg.app_version` peer mismatch detection (plus protocol incompatibility warnings).
+- **Custom portrait QR scanner (Android)**: single-format QR lock, centered ROI, continuous focus, torch toggle, direct `IP:Port` shortcut, and matching permission prompt.
+- **Release checksums**: GitHub Actions release workflow now publishes `SHA256SUMS.txt` alongside Windows and Android artifacts.
+
+### Changed
+- **Centralized desktop i18n**: consolidated all frontend locale dictionaries into `apps/desktop/src/i18n/messages.ts` and native Rust desktop labels into `apps/desktop/src-tauri/src/i18n.rs`.
+- **Smooth UI transitions**: added restrained hardware-friendly transitions across modals, drawers, accordions, dropdown menus, progress bars, Android screen switches, and bottom sheet entrances (honoring `prefers-reduced-motion`).
+- **Android adaptive icon**: rescaled foreground mark inside the safe circle (`0.72` scale, `4.9` stroke) so rounded launcher masks frame it evenly.
+- **Always-online reliability**: added TCP `SO_KEEPALIVE`, app-level `Ping`/`Pong` heartbeat, UDP + backoff auto-reconnect, and MCP auto-reconnect.
+
+### Fixed
+- Resolved all findings from adversarial audit across core storage, session, MCP security, FFI, bridge, desktop, and Android.
+- Fixed Android SELinux `EACCES` on `hard_link` by using `renameat2(RENAME_NOREPLACE)` directly.
+- Fixed duplicate send entries in desktop transfer history and added text preview card to Android share sheet.
+- Bundled/guarded `WebView2Loader.dll` for local MinGW desktop builds.
+
 ## [0.1.0] - 2026-12-28
 
 ### Added

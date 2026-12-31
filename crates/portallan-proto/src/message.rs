@@ -56,6 +56,9 @@ pub struct HelloMsg {
     pub supports_padding: bool,
     /// Optional TCP port this peer listens on (used to refresh last_addr).
     pub listen_port: u16,
+    /// Optional peer application version (e.g. "1.1.0") for cross-device mismatch hints.
+    #[serde(default)]
+    pub app_version: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

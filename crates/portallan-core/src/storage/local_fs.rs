@@ -1,17 +1,29 @@
 use super::{
-    cleanup, paths::validate_receive_root, space::RealSpaceProvider, CleanupReport, FileOpenSpec,
-    FileSink, FinalizedFile, ReceiveStorage, ResumeState, SpaceProvider, SpaceReservation,
-    StorageError, VolumeSpaceInfo,
+    cleanup,
+    paths::{ensure_not_reparse_or_symlink, is_reparse_or_symlink, validate_receive_root},
+    space::RealSpaceProvider,
+    CleanupReport, FileOpenSpec, FileSink, FinalizedFile, ReceiveStorage, ResumeState,
+    SpaceProvider, SpaceReservation, StorageError, VolumeSpaceInfo,
 };
 use async_trait::async_trait;
-use portallan_crypto::hash::StreamHasher;
+use portallan_crypto::hash::{blake3_digest, StreamHasher};
+use portallan_crypto::identity::to_hex;
 use portallan_proto::message::{bitmap_get, bitmap_set, ReceiveDestination};
-use portallan_proto::{sanitize::is_within_root, CHUNK_SIZE};
+use portallan_proto::sanitize::{is_reserved_agent_inbox_segment, is_within_root, truncate_utf16};
+use portallan_proto::{CHUNK_SIZE, MAX_SAFE_FILE_SIZE_BYTES};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
+
+const NTFS_MAX_SEGMENT_UTF16: usize = 255;
+/// Maximum forward offset jump allowed above `committed_frontier` (caps sparse-file amplification).
+const MAX_INFLIGHT_CHUNK_WINDOW: u64 = 4 * CHUNK_SIZE as u64;
+/// Maximum disjoint byte intervals tracked per active sink (prevents O(N^2) Vec::splice DoS).
+const MAX_WRITTEN_INTERVALS: usize = 512;
+/// Fixed binary record size for `.resume.idx`: `[chunk_idx: u32 LE][chunk_len: u32 LE][blake3: 32B][tag4: 4B]`.
+const RESUME_IDX_RECORD_LEN: usize = 44;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ResumeMeta {
@@ -20,19 +32,278 @@ struct ResumeMeta {
     rel_path: String,
     destination: ReceiveDestination,
     total_size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     verified_chunks: Vec<u8>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     chunk_lens: BTreeMap<u32, u32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     chunk_hashes: BTreeMap<u32, [u8; 32]>,
+}
+
+struct LoadedResume {
+    meta: ResumeMeta,
+    already_written_bytes: u64,
+    committed_frontier: u64,
+    valid_idx_len: u64,
+    part_len: u64,
+}
+
+fn encode_resume_idx_record(
+    chunk_idx: u32,
+    chunk_len: u32,
+    digest: &[u8; 32],
+) -> [u8; RESUME_IDX_RECORD_LEN] {
+    let mut rec = [0u8; RESUME_IDX_RECORD_LEN];
+    rec[0..4].copy_from_slice(&chunk_idx.to_le_bytes());
+    rec[4..8].copy_from_slice(&chunk_len.to_le_bytes());
+    rec[8..40].copy_from_slice(digest);
+    let tag = blake3_digest(&rec[..40]);
+    rec[40..44].copy_from_slice(&tag[..4]);
+    rec
+}
+
+fn decode_resume_idx_record(rec: &[u8; RESUME_IDX_RECORD_LEN]) -> Option<(u32, u32, [u8; 32])> {
+    let tag = blake3_digest(&rec[..40]);
+    if rec[40..44] != tag[..4] {
+        return None;
+    }
+    let chunk_idx = u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]);
+    let chunk_len = u32::from_le_bytes([rec[4], rec[5], rec[6], rec[7]]);
+    let mut digest = [0u8; 32];
+    digest.copy_from_slice(&rec[8..40]);
+    Some((chunk_idx, chunk_len, digest))
+}
+
+fn check_destination_isolation(
+    destination: ReceiveDestination,
+    safe_rel: &Path,
+) -> Result<(), StorageError> {
+    if destination == ReceiveDestination::Default && is_reserved_agent_inbox_segment(safe_rel) {
+        return Err(StorageError::PathRejected(
+            "destination 'default' cannot write into reserved 'agent-inbox/' directory".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn remove_staging_files_if_safe(part_path: &Path, meta_path: &Path, idx_path: &Path) {
+    let meta_tmp = meta_path.with_extension("resume.tmp");
+    for p in [part_path, meta_path, idx_path, meta_tmp.as_path()] {
+        if let Ok(meta) = std::fs::symlink_metadata(p) {
+            if !is_reparse_or_symlink(&meta) {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_and_validate_resume(
+    part_path: &Path,
+    meta_path: &Path,
+    idx_path: &Path,
+    expected_batch_id: &str,
+    expected_file_id: u32,
+    expected_destination: ReceiveDestination,
+    expected_rel_str: &str,
+    expected_total_size: Option<u64>,
+) -> Result<Option<LoadedResume>, StorageError> {
+    // Reject symlinks/reparse points on staging files before reading or deleting anything.
+    ensure_not_reparse_or_symlink(part_path)?;
+    ensure_not_reparse_or_symlink(meta_path)?;
+    ensure_not_reparse_or_symlink(idx_path)?;
+
+    let part_meta = match std::fs::symlink_metadata(part_path) {
+        Ok(m) if m.is_file() => m,
+        Ok(_) => return Err(StorageError::SymlinkDetected(part_path.display().to_string())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(StorageError::Io(e)),
+    };
+    let meta_stat = match std::fs::symlink_metadata(meta_path) {
+        Ok(m) if m.is_file() => m,
+        Ok(_) => return Err(StorageError::SymlinkDetected(meta_path.display().to_string())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(StorageError::Io(e)),
+    };
+    let _ = meta_stat;
+
+    let raw = match std::fs::read(meta_path) {
+        Ok(b) => b,
+        Err(_) => {
+            remove_staging_files_if_safe(part_path, meta_path, idx_path);
+            return Ok(None);
+        }
+    };
+    let mut meta = match serde_json::from_slice::<ResumeMeta>(&raw) {
+        Ok(m) => m,
+        Err(_) => {
+            remove_staging_files_if_safe(part_path, meta_path, idx_path);
+            return Ok(None);
+        }
+    };
+
+    if meta.batch_id != expected_batch_id
+        || meta.file_id != expected_file_id
+        || meta.destination != expected_destination
+        || meta.rel_path != expected_rel_str
+        || meta.total_size != expected_total_size
+    {
+        remove_staging_files_if_safe(part_path, meta_path, idx_path);
+        return Ok(None);
+    }
+
+    // Merge append-only binary `.resume.idx` records (tolerant of a trailing torn record).
+    let mut valid_idx_len = 0u64;
+    match std::fs::symlink_metadata(idx_path) {
+        Ok(m) if m.is_file() => {
+            let idx_raw = match std::fs::read(idx_path) {
+                Ok(b) => b,
+                Err(_) => {
+                    remove_staging_files_if_safe(part_path, meta_path, idx_path);
+                    return Ok(None);
+                }
+            };
+            let full_records = idx_raw.len() / RESUME_IDX_RECORD_LEN;
+            for i in 0..full_records {
+                let start = i * RESUME_IDX_RECORD_LEN;
+                let mut rec = [0u8; RESUME_IDX_RECORD_LEN];
+                rec.copy_from_slice(&idx_raw[start..start + RESUME_IDX_RECORD_LEN]);
+                let Some((cidx, clen, chash)) = decode_resume_idx_record(&rec) else {
+                    if i + 1 == full_records {
+                        // Last record torn during crash; ignore trailing corrupt entry.
+                        break;
+                    }
+                    remove_staging_files_if_safe(part_path, meta_path, idx_path);
+                    return Ok(None);
+                };
+                if (clen as usize) > CHUNK_SIZE {
+                    remove_staging_files_if_safe(part_path, meta_path, idx_path);
+                    return Ok(None);
+                }
+                if !bitmap_get(&meta.verified_chunks, cidx) {
+                    bitmap_set(&mut meta.verified_chunks, cidx);
+                }
+                meta.chunk_lens.insert(cidx, clen);
+                meta.chunk_hashes.insert(cidx, chash);
+                valid_idx_len = ((i + 1) * RESUME_IDX_RECORD_LEN) as u64;
+            }
+        }
+        Ok(_) => return Err(StorageError::SymlinkDetected(idx_path.display().to_string())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(StorageError::Io(e)),
+    }
+
+    let part_len = part_meta.len();
+
+    // Ensure every bit set in `verified_chunks` has a corresponding `chunk_lens` record.
+    for (byte_idx, &b) in meta.verified_chunks.iter().enumerate() {
+        if b == 0 {
+            continue;
+        }
+        for bit in 0..8u32 {
+            if (b & (1 << bit)) != 0 {
+                let cidx = (byte_idx as u32).saturating_mul(8).saturating_add(bit);
+                if !meta.chunk_lens.contains_key(&cidx) {
+                    remove_staging_files_if_safe(part_path, meta_path, idx_path);
+                    return Ok(None);
+                }
+            }
+        }
+    }
+
+    // Validate every committed chunk fits within actual `.part` length and declared size.
+    let mut already_written_bytes = 0u64;
+    let mut committed_frontier = 0u64;
+    for (&idx, &len) in &meta.chunk_lens {
+        if (len as usize) > CHUNK_SIZE {
+            remove_staging_files_if_safe(part_path, meta_path, idx_path);
+            return Ok(None);
+        }
+        let end = (idx as u64)
+            .checked_mul(CHUNK_SIZE as u64)
+            .and_then(|o| o.checked_add(len as u64));
+        let fits_part = end.is_some_and(|e| e <= part_len);
+        let fits_expected = expected_total_size.map_or(true, |ts| end.is_some_and(|e| e <= ts));
+        if !fits_part || !fits_expected {
+            remove_staging_files_if_safe(part_path, meta_path, idx_path);
+            return Ok(None);
+        }
+        let end_val = end.unwrap();
+        already_written_bytes = already_written_bytes.saturating_add(len as u64);
+        committed_frontier = committed_frontier.max(end_val);
+    }
+    if expected_total_size.is_some_and(|ts| part_len > ts) {
+        remove_staging_files_if_safe(part_path, meta_path, idx_path);
+        return Ok(None);
+    }
+
+    Ok(Some(LoadedResume {
+        meta,
+        already_written_bytes,
+        committed_frontier,
+        valid_idx_len,
+        part_len,
+    }))
+}
+
+fn write_resume_header(meta_path: &Path, meta: &ResumeMeta) -> Result<(), StorageError> {
+    let header = ResumeMeta {
+        batch_id: meta.batch_id.clone(),
+        file_id: meta.file_id,
+        rel_path: meta.rel_path.clone(),
+        destination: meta.destination,
+        total_size: meta.total_size,
+        verified_chunks: Vec::new(),
+        chunk_lens: BTreeMap::new(),
+        chunk_hashes: BTreeMap::new(),
+    };
+    let meta_tmp = meta_path.with_extension("resume.tmp");
+    ensure_not_reparse_or_symlink(meta_path)?;
+    ensure_not_reparse_or_symlink(&meta_tmp)?;
+    let encoded = serde_json::to_vec(&header)
+        .map_err(|e| StorageError::Io(std::io::Error::other(e)))?;
+    {
+        let mut tf = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&meta_tmp)?;
+        tf.write_all(&encoded)?;
+        tf.sync_all()?;
+    }
+    std::fs::rename(&meta_tmp, meta_path)?;
+    Ok(())
+}
+
+/// RAII refcounted guard keeping a staging stem protected from `cleanup_orphans` while any sink is live.
+struct ActiveStemGuard {
+    active_stems: Arc<Mutex<HashMap<String, usize>>>,
+    stem: String,
+}
+
+impl Drop for ActiveStemGuard {
+    fn drop(&mut self) {
+        let mut map = self.active_stems.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cnt) = map.get_mut(&self.stem) {
+            if *cnt <= 1 {
+                map.remove(&self.stem);
+            } else {
+                *cnt -= 1;
+            }
+        }
+    }
 }
 
 /// Windows/desktop local filesystem implementation of `ReceiveStorage`.
 /// Stages all incomplete transfers in `<receive_root>/.portallan-tmp/` on the same volume
-/// and atomically renames into `<receive_root>/` or `<receive_root>/agent-inbox/` after BLAKE3 verification.
+/// and atomically moves without overwriting into `<receive_root>/` or `<receive_root>/agent-inbox/`
+/// after BLAKE3 verification.
 pub struct LocalFsReceiveStorage {
     root: PathBuf,
     tmp_dir: PathBuf,
     space_provider: Arc<dyn SpaceProvider>,
     dedup_index: Arc<Mutex<HashSet<(String, [u8; 32])>>>,
+    active_stems: Arc<Mutex<HashMap<String, usize>>>,
     rename_lock: Arc<Mutex<()>>,
 }
 
@@ -52,6 +323,7 @@ impl LocalFsReceiveStorage {
             tmp_dir,
             space_provider,
             dedup_index: Arc::new(Mutex::new(HashSet::new())),
+            active_stems: Arc::new(Mutex::new(HashMap::new())),
             rename_lock: Arc::new(Mutex::new(())),
         })
     }
@@ -71,16 +343,28 @@ impl LocalFsReceiveStorage {
         }
     }
 
-    fn staging_paths(&self, batch_id: &str, file_id: u32) -> (PathBuf, PathBuf) {
-        let safe_batch: String = batch_id
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-            .collect();
-        let stem = format!("{safe_batch}-{file_id}");
-        (
-            self.tmp_dir.join(format!("{stem}.part")),
-            self.tmp_dir.join(format!("{stem}.resume")),
-        )
+    /// Computes a fixed-length collision-free staging stem using `BLAKE3(len(peer) || peer || batch_id)`.
+    pub fn staging_stem_for(peer_device_id: &str, batch_id: &str, file_id: u32) -> String {
+        let mut hasher = StreamHasher::new();
+        hasher.update(&(peer_device_id.len() as u64).to_le_bytes());
+        hasher.update(peer_device_id.as_bytes());
+        hasher.update(batch_id.as_bytes());
+        let digest = hasher.finalize();
+        let prefix = to_hex(&digest[..8]);
+        format!("{prefix}-{file_id}")
+    }
+
+    fn staging_paths_for(
+        &self,
+        peer_device_id: &str,
+        batch_id: &str,
+        file_id: u32,
+    ) -> (String, PathBuf, PathBuf, PathBuf) {
+        let stem = Self::staging_stem_for(peer_device_id, batch_id, file_id);
+        let part = self.tmp_dir.join(format!("{stem}.part"));
+        let meta = self.tmp_dir.join(format!("{stem}.resume"));
+        let idx = self.tmp_dir.join(format!("{stem}.resume.idx"));
+        (stem, part, meta, idx)
     }
 }
 
@@ -89,6 +373,63 @@ fn dest_key(d: ReceiveDestination) -> &'static str {
         ReceiveDestination::Default => "default",
         ReceiveDestination::AgentInbox => "agent_inbox",
     }
+}
+
+fn would_exceed_interval_limit(
+    intervals: &[(u64, u64)],
+    start: u64,
+    end: u64,
+    max_intervals: usize,
+) -> bool {
+    if end <= start || intervals.len() < max_intervals {
+        return false;
+    }
+    // Allowed if `[start, end)` touches or overlaps any existing interval (so it won't add a new slot).
+    !intervals.iter().any(|&(s, e)| !(e < start || s > end))
+}
+
+/// Inserts `[start, end)` into sorted, disjoint merged intervals and returns newly covered bytes.
+fn record_written_interval(intervals: &mut Vec<(u64, u64)>, start: u64, end: u64) -> u64 {
+    if end <= start {
+        return 0;
+    }
+    let mut new_start = start;
+    let mut new_end = end;
+    let mut covered_overlap = 0u64;
+    let mut insert_idx = 0usize;
+    let mut remove_end = 0usize;
+
+    let mut found_first = false;
+    for (idx, &(s, e)) in intervals.iter().enumerate() {
+        if e < start {
+            insert_idx = idx + 1;
+            continue;
+        }
+        if s > end {
+            if !found_first {
+                remove_end = idx;
+                found_first = true;
+            }
+            break;
+        }
+        if !found_first {
+            insert_idx = idx;
+            found_first = true;
+        }
+        remove_end = idx + 1;
+        let ov_s = s.max(start);
+        let ov_e = e.min(end);
+        if ov_e > ov_s {
+            covered_overlap = covered_overlap.saturating_add(ov_e - ov_s);
+        }
+        new_start = new_start.min(s);
+        new_end = new_end.max(e);
+    }
+    if !found_first {
+        remove_end = insert_idx;
+    }
+    intervals.splice(insert_idx..remove_end, std::iter::once((new_start, new_end)));
+    (end - start).saturating_sub(covered_overlap)
 }
 
 #[async_trait]
@@ -102,11 +443,39 @@ impl ReceiveStorage for LocalFsReceiveStorage {
     }
 
     fn reclaimable_orphan_bytes(&self) -> Result<u64, StorageError> {
-        cleanup::scan_orphan_bytes(&self.tmp_dir)
+        if ensure_not_reparse_or_symlink(&self.root).is_err() {
+            tracing::warn!(
+                "skipping orphan scan: receive root is a symlink/reparse point ({})",
+                self.root.display()
+            );
+            return Ok(0);
+        }
+        let active: HashSet<String> = self
+            .active_stems
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .cloned()
+            .collect();
+        cleanup::scan_orphan_bytes_excluding(&self.tmp_dir, &active)
     }
 
     fn cleanup_orphans(&self, max_age_secs: u64) -> Result<CleanupReport, StorageError> {
-        cleanup::purge_orphans(&self.tmp_dir, max_age_secs)
+        if ensure_not_reparse_or_symlink(&self.root).is_err() {
+            tracing::warn!(
+                "skipping orphan cleanup: receive root is a symlink/reparse point ({})",
+                self.root.display()
+            );
+            return Ok(CleanupReport::default());
+        }
+        let active: HashSet<String> = self
+            .active_stems
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .cloned()
+            .collect();
+        cleanup::purge_orphans_excluding(&self.tmp_dir, max_age_secs, &active)
     }
 
     async fn find_duplicate(
@@ -128,26 +497,65 @@ impl ReceiveStorage for LocalFsReceiveStorage {
         destination: ReceiveDestination,
         safe_rel_path: &Path,
     ) -> Result<Option<ResumeState>, StorageError> {
-        let (part_path, meta_path) = self.staging_paths(batch_id, file_id);
-        if !part_path.exists() || !meta_path.exists() {
-            return Ok(None);
-        }
-        let Ok(raw) = std::fs::read(&meta_path) else {
-            return Ok(None);
-        };
-        let Ok(meta) = serde_json::from_slice::<ResumeMeta>(&raw) else {
-            return Ok(None);
-        };
-        if meta.destination != destination
-            || meta.rel_path != safe_rel_path.to_string_lossy()
+        self.probe_resume_for_peer("", batch_id, file_id, destination, safe_rel_path, None)
+            .await
+    }
+
+    async fn probe_resume_for_peer(
+        &self,
+        peer_device_id: &str,
+        batch_id: &str,
+        file_id: u32,
+        destination: ReceiveDestination,
+        safe_rel_path: &Path,
+        expected_total_size: Option<u64>,
+    ) -> Result<Option<ResumeState>, StorageError> {
+        check_destination_isolation(destination, safe_rel_path)?;
+
+        let (stem, part_path, meta_path, idx_path) =
+            self.staging_paths_for(peer_device_id, batch_id, file_id);
+
+        // Never inspect or delete staging files belonging to an active in-flight stream.
+        if self
+            .active_stems
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&stem)
         {
             return Ok(None);
         }
-        let already_written_bytes: u64 = meta.chunk_lens.values().map(|&l| l as u64).sum();
-        Ok(Some(ResumeState {
-            verified_chunks: meta.verified_chunks,
-            already_written_bytes,
-        }))
+
+        let root = self.root.clone();
+        let tmp_dir = self.tmp_dir.clone();
+        let rel_str = safe_rel_path.to_string_lossy().to_string();
+        let batch_id_owned = batch_id.to_string();
+
+        tokio::task::spawn_blocking(move || {
+            ensure_not_reparse_or_symlink(&root)?;
+            ensure_not_reparse_or_symlink(&tmp_dir)?;
+            let loaded = load_and_validate_resume(
+                &part_path,
+                &meta_path,
+                &idx_path,
+                &batch_id_owned,
+                file_id,
+                destination,
+                &rel_str,
+                expected_total_size,
+            )?;
+            let Some(loaded) = loaded else {
+                return Ok(None);
+            };
+            if loaded.meta.chunk_lens.is_empty() {
+                return Ok(None);
+            }
+            Ok(Some(ResumeState {
+                verified_chunks: loaded.meta.verified_chunks,
+                already_written_bytes: loaded.already_written_bytes,
+            }))
+        })
+        .await
+        .map_err(|e| StorageError::Io(std::io::Error::other(e)))?
     }
 
     async fn open_sink(
@@ -155,56 +563,192 @@ impl ReceiveStorage for LocalFsReceiveStorage {
         spec: FileOpenSpec,
         reservation: SpaceReservation,
     ) -> Result<Box<dyn FileSink>, StorageError> {
-        let dest_base = self.dest_root(spec.destination);
-        std::fs::create_dir_all(&dest_base)?;
-        ensure_no_symlink_components(&dest_base, &spec.safe_rel_path)?;
+        self.open_sink_for_peer("", spec, reservation).await
+    }
 
-        let (part_path, meta_path) = self.staging_paths(&spec.batch_id, spec.file_id);
-        std::fs::create_dir_all(&self.tmp_dir)?;
+    async fn open_sink_for_peer(
+        &self,
+        peer_device_id: &str,
+        spec: FileOpenSpec,
+        reservation: SpaceReservation,
+    ) -> Result<Box<dyn FileSink>, StorageError> {
+        check_destination_isolation(spec.destination, &spec.safe_rel_path)?;
 
-        let meta = if spec.resume_existing && meta_path.exists() && part_path.exists() {
-            let raw = std::fs::read(&meta_path)?;
-            serde_json::from_slice::<ResumeMeta>(&raw).unwrap_or(ResumeMeta {
-                batch_id: spec.batch_id.clone(),
-                file_id: spec.file_id,
-                rel_path: spec.safe_rel_path.to_string_lossy().to_string(),
-                destination: spec.destination,
-                total_size: spec.total_size,
-                verified_chunks: Vec::new(),
-                chunk_lens: BTreeMap::new(),
-                chunk_hashes: BTreeMap::new(),
-            })
-        } else {
-            ResumeMeta {
-                batch_id: spec.batch_id.clone(),
-                file_id: spec.file_id,
-                rel_path: spec.safe_rel_path.to_string_lossy().to_string(),
-                destination: spec.destination,
-                total_size: spec.total_size,
-                verified_chunks: Vec::new(),
-                chunk_lens: BTreeMap::new(),
-                chunk_hashes: BTreeMap::new(),
+        let raw_root = self.root.clone();
+        let raw_dest_base = self.dest_root(spec.destination);
+        let tmp_dir = self.tmp_dir.clone();
+        let (stem, part_path, meta_path, idx_path) =
+            self.staging_paths_for(peer_device_id, &spec.batch_id, spec.file_id);
+        let active_stems = self.active_stems.clone();
+
+        // Reject duplicate concurrent opens of the same staging stem and refcount live holders.
+        {
+            let mut map = active_stems.lock().unwrap_or_else(|e| e.into_inner());
+            if map.contains_key(&stem) {
+                return Err(StorageError::Unavailable(format!(
+                    "staging file already active for stream stem {stem}"
+                )));
             }
+            map.insert(stem.clone(), 1);
+        }
+        let active_guard = ActiveStemGuard {
+            active_stems,
+            stem,
         };
 
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(!spec.resume_existing)
-            .open(&part_path)?;
+        let safe_rel = spec.safe_rel_path.clone();
+        let resume_existing = spec.resume_existing;
+        let open_spec = spec.clone();
 
-        let initial_bytes: u64 = meta.chunk_lens.values().map(|&l| l as u64).sum();
+        let part_path_c = part_path.clone();
+        let meta_path_c = meta_path.clone();
+        let idx_path_c = idx_path.clone();
+        let tmp_dir_c = tmp_dir.clone();
+        let raw_root_c = raw_root.clone();
+        let raw_dest_base_c = raw_dest_base.clone();
+
+        let (file, idx_file, meta, intervals, initial_bytes, committed_frontier, part_len, canon_dest_base) =
+            tokio::task::spawn_blocking(move || -> Result<_, StorageError> {
+                ensure_not_reparse_or_symlink(&raw_root_c)?;
+                ensure_not_reparse_or_symlink(&raw_dest_base_c)?;
+                ensure_not_reparse_or_symlink(&tmp_dir_c)?;
+
+                std::fs::create_dir_all(&raw_dest_base_c)?;
+                let canon_root = std::fs::canonicalize(&raw_root_c)?;
+                let canon_base = std::fs::canonicalize(&raw_dest_base_c)?;
+                if canon_base != canon_root && !is_within_root(&canon_root, &canon_base) {
+                    return Err(StorageError::SymlinkDetected(
+                        canon_base.display().to_string(),
+                    ));
+                }
+                ensure_no_reparse_components(&canon_base, &safe_rel)?;
+
+                std::fs::create_dir_all(&tmp_dir_c)?;
+                let canon_tmp = std::fs::canonicalize(&tmp_dir_c)?;
+                if !is_within_root(&canon_root, &canon_tmp) {
+                    return Err(StorageError::SymlinkDetected(
+                        canon_tmp.display().to_string(),
+                    ));
+                }
+
+                let meta_tmp = meta_path_c.with_extension("resume.tmp");
+                ensure_not_reparse_or_symlink(&part_path_c)?;
+                ensure_not_reparse_or_symlink(&meta_path_c)?;
+                ensure_not_reparse_or_symlink(&idx_path_c)?;
+                ensure_not_reparse_or_symlink(&meta_tmp)?;
+
+                let fresh_rel = open_spec.safe_rel_path.to_string_lossy().to_string();
+                let fresh_meta = ResumeMeta {
+                    batch_id: open_spec.batch_id.clone(),
+                    file_id: open_spec.file_id,
+                    rel_path: fresh_rel.clone(),
+                    destination: open_spec.destination,
+                    total_size: open_spec.total_size,
+                    verified_chunks: Vec::new(),
+                    chunk_lens: BTreeMap::new(),
+                    chunk_hashes: BTreeMap::new(),
+                };
+
+                let resumed = if resume_existing {
+                    load_and_validate_resume(
+                        &part_path_c,
+                        &meta_path_c,
+                        &idx_path_c,
+                        &open_spec.batch_id,
+                        open_spec.file_id,
+                        open_spec.destination,
+                        &fresh_rel,
+                        open_spec.total_size,
+                    )?
+                } else {
+                    None
+                };
+
+                let (meta, should_truncate, committed_frontier, part_len, idx_file) =
+                    if let Some(loaded) = resumed {
+                        // Trim any torn trailing bytes in `.resume.idx` before appending new commits.
+                        let idx_f = match std::fs::symlink_metadata(&idx_path_c) {
+                            Ok(m) if m.is_file() => {
+                                let mut f = std::fs::OpenOptions::new()
+                                    .read(true)
+                                    .write(true)
+                                    .open(&idx_path_c)?;
+                                if m.len() != loaded.valid_idx_len {
+                                    f.set_len(loaded.valid_idx_len)?;
+                                }
+                                f.seek(SeekFrom::End(0))?;
+                                Some(f)
+                            }
+                            Ok(_) => {
+                                return Err(StorageError::SymlinkDetected(
+                                    idx_path_c.display().to_string(),
+                                ))
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                            Err(e) => return Err(StorageError::Io(e)),
+                        };
+                        (
+                            loaded.meta,
+                            false,
+                            loaded.committed_frontier,
+                            loaded.part_len,
+                            idx_f,
+                        )
+                    } else {
+                        remove_staging_files_if_safe(&part_path_c, &meta_path_c, &idx_path_c);
+                        write_resume_header(&meta_path_c, &fresh_meta)?;
+                        (fresh_meta, true, 0u64, 0u64, None)
+                    };
+
+                let file = std::fs::OpenOptions::new()
+                    .create(true)
+                    .read(true)
+                    .write(true)
+                    .truncate(should_truncate)
+                    .open(&part_path_c)?;
+
+                let mut intervals = Vec::new();
+                let mut initial_bytes = 0u64;
+                for (&idx, &len) in &meta.chunk_lens {
+                    let s = (idx as u64).saturating_mul(CHUNK_SIZE as u64);
+                    let e = s.saturating_add(len as u64);
+                    initial_bytes =
+                        initial_bytes.saturating_add(record_written_interval(&mut intervals, s, e));
+                }
+                Ok((
+                    file,
+                    idx_file,
+                    meta,
+                    intervals,
+                    initial_bytes,
+                    committed_frontier,
+                    part_len,
+                    canon_base,
+                ))
+            })
+            .await
+            .map_err(|e| StorageError::Io(std::io::Error::other(e)))??;
+
         Ok(Box::new(LocalFsFileSink {
-            dest_base,
+            raw_root,
+            raw_dest_base,
+            dest_base: canon_dest_base,
+            tmp_dir,
             safe_rel_path: spec.safe_rel_path,
             destination: spec.destination,
+            expected_total_size: spec.total_size,
             part_path,
             meta_path,
-            file,
+            idx_path,
+            file: Some(file),
+            idx_file,
             meta,
+            written_intervals: intervals,
             bytes_written: initial_bytes,
+            committed_frontier,
+            part_len,
             reservation,
+            active_guard: Some(active_guard),
             dedup_index: self.dedup_index.clone(),
             rename_lock: self.rename_lock.clone(),
         }))
@@ -212,15 +756,25 @@ impl ReceiveStorage for LocalFsReceiveStorage {
 }
 
 struct LocalFsFileSink {
+    raw_root: PathBuf,
+    raw_dest_base: PathBuf,
     dest_base: PathBuf,
+    tmp_dir: PathBuf,
     safe_rel_path: PathBuf,
     destination: ReceiveDestination,
+    expected_total_size: Option<u64>,
     part_path: PathBuf,
     meta_path: PathBuf,
-    file: std::fs::File,
+    idx_path: PathBuf,
+    file: Option<std::fs::File>,
+    idx_file: Option<std::fs::File>,
     meta: ResumeMeta,
+    written_intervals: Vec<(u64, u64)>,
     bytes_written: u64,
+    committed_frontier: u64,
+    part_len: u64,
     reservation: SpaceReservation,
+    active_guard: Option<ActiveStemGuard>,
     dedup_index: Arc<Mutex<HashSet<(String, [u8; 32])>>>,
     rename_lock: Arc<Mutex<()>>,
 }
@@ -233,13 +787,81 @@ impl FileSink for LocalFsFileSink {
         slice_offset: u32,
         data: &[u8],
     ) -> Result<(), StorageError> {
+        let within_chunk = (slice_offset as u64)
+            .checked_add(data.len() as u64)
+            .ok_or_else(|| StorageError::PathRejected("slice offset overflow".to_string()))?;
+        if within_chunk > CHUNK_SIZE as u64 {
+            return Err(StorageError::PathRejected(format!(
+                "slice [{slice_offset}..{within_chunk}) exceeds CHUNK_SIZE {CHUNK_SIZE}"
+            )));
+        }
+        if bitmap_get(&self.meta.verified_chunks, chunk_idx) {
+            return Err(StorageError::PathRejected(format!(
+                "chunk {chunk_idx} is already committed and immutable"
+            )));
+        }
+
         let abs_offset = (chunk_idx as u64)
-            .saturating_mul(CHUNK_SIZE as u64)
-            .saturating_add(slice_offset as u64);
-        self.file.seek(SeekFrom::Start(abs_offset))?;
-        self.file.write_all(data)?;
-        self.bytes_written = self.bytes_written.saturating_add(data.len() as u64);
-        self.reservation.mark_written(data.len() as u64);
+            .checked_mul(CHUNK_SIZE as u64)
+            .and_then(|o| o.checked_add(slice_offset as u64))
+            .ok_or_else(|| StorageError::PathRejected("slice offset overflow".to_string()))?;
+        let end_offset = abs_offset
+            .checked_add(data.len() as u64)
+            .ok_or_else(|| StorageError::PathRejected("slice end overflow".to_string()))?;
+        if end_offset > MAX_SAFE_FILE_SIZE_BYTES {
+            return Err(StorageError::PathRejected(
+                "slice exceeds maximum safe file size".to_string(),
+            ));
+        }
+        if let Some(expected) = self.expected_total_size {
+            if end_offset > expected {
+                return Err(StorageError::SizeMismatch {
+                    expected,
+                    actual: end_offset,
+                });
+            }
+        }
+        if abs_offset > self.committed_frontier.saturating_add(MAX_INFLIGHT_CHUNK_WINDOW) {
+            return Err(StorageError::PathRejected(
+                "slice offset jump exceeds in-flight chunk window".to_string(),
+            ));
+        }
+        if would_exceed_interval_limit(
+            &self.written_intervals,
+            abs_offset,
+            end_offset,
+            MAX_WRITTEN_INTERVALS,
+        ) {
+            return Err(StorageError::PathRejected(
+                "too many fragmented write intervals in active chunk".to_string(),
+            ));
+        }
+
+        let mut file = self
+            .file
+            .take()
+            .ok_or_else(|| StorageError::Io(std::io::Error::other("sink file handle closed")))?;
+        let payload = data.to_vec();
+        let (file_back, res) = tokio::task::spawn_blocking(move || {
+            let r = (|| -> Result<(), StorageError> {
+                file.seek(SeekFrom::Start(abs_offset))?;
+                file.write_all(&payload)?;
+                Ok(())
+            })();
+            (file, r)
+        })
+        .await
+        .map_err(|e| StorageError::Io(std::io::Error::other(e)))?;
+        self.file = Some(file_back);
+        res?;
+
+        let newly_written =
+            record_written_interval(&mut self.written_intervals, abs_offset, end_offset);
+        self.bytes_written = self.bytes_written.saturating_add(newly_written);
+        // Release reservation against physical `.part` extension (handles sparse gaps conservatively).
+        let extended = end_offset.saturating_sub(self.part_len);
+        self.part_len = self.part_len.max(end_offset);
+        self.reservation.mark_written(extended);
         Ok(())
     }
 
@@ -249,31 +871,107 @@ impl FileSink for LocalFsFileSink {
         chunk_len: u32,
         expected_digest: &[u8; 32],
     ) -> Result<(), StorageError> {
-        self.file.flush()?;
-        let abs_offset = (chunk_idx as u64).saturating_mul(CHUNK_SIZE as u64);
-        self.file.seek(SeekFrom::Start(abs_offset))?;
-        let mut buf = vec![0u8; chunk_len as usize];
-        self.file.read_exact(&mut buf)?;
-
-        let mut hasher = StreamHasher::new();
-        hasher.update(&buf);
-        let actual = hasher.finalize();
-        if &actual != expected_digest {
-            return Err(StorageError::ChunkHashMismatch(chunk_idx));
+        if (chunk_len as usize) > CHUNK_SIZE {
+            return Err(StorageError::PathRejected(format!(
+                "chunk_len {chunk_len} exceeds CHUNK_SIZE {CHUNK_SIZE}"
+            )));
         }
+        let abs_offset = (chunk_idx as u64)
+            .checked_mul(CHUNK_SIZE as u64)
+            .ok_or_else(|| StorageError::PathRejected("chunk offset overflow".to_string()))?;
+        let end_offset = abs_offset
+            .checked_add(chunk_len as u64)
+            .ok_or_else(|| StorageError::PathRejected("chunk end overflow".to_string()))?;
+        if end_offset > MAX_SAFE_FILE_SIZE_BYTES {
+            return Err(StorageError::PathRejected(
+                "chunk exceeds maximum safe file size".to_string(),
+            ));
+        }
+        if let Some(expected) = self.expected_total_size {
+            if end_offset > expected {
+                return Err(StorageError::SizeMismatch {
+                    expected,
+                    actual: end_offset,
+                });
+            }
+        }
+
+        // Idempotent handling for repeated commit of an already-committed chunk.
+        if bitmap_get(&self.meta.verified_chunks, chunk_idx) {
+            if self.meta.chunk_lens.get(&chunk_idx) != Some(&chunk_len) {
+                return Err(StorageError::PathRejected(format!(
+                    "chunk {chunk_idx} already committed with different length"
+                )));
+            }
+            if self.meta.chunk_hashes.get(&chunk_idx) != Some(expected_digest) {
+                return Err(StorageError::ChunkHashMismatch(chunk_idx));
+            }
+            return Ok(());
+        }
+
+        if abs_offset > self.committed_frontier.saturating_add(MAX_INFLIGHT_CHUNK_WINDOW) {
+            return Err(StorageError::PathRejected(
+                "chunk offset jump exceeds in-flight chunk window".to_string(),
+            ));
+        }
+
+        let mut file = self
+            .file
+            .take()
+            .ok_or_else(|| StorageError::Io(std::io::Error::other("sink file handle closed")))?;
+        let mut idx_file = self.idx_file.take();
+        let idx_path = self.idx_path.clone();
+        let expected_hash = *expected_digest;
+
+        let (file_back, idx_back, res) = tokio::task::spawn_blocking(move || {
+            let r = (|| -> Result<[u8; 32], StorageError> {
+                file.flush()?;
+                file.seek(SeekFrom::Start(abs_offset))?;
+                let mut buf = vec![0u8; chunk_len as usize];
+                file.read_exact(&mut buf)?;
+
+                let mut hasher = StreamHasher::new();
+                hasher.update(&buf);
+                let actual = hasher.finalize();
+                if actual != expected_hash {
+                    return Err(StorageError::ChunkHashMismatch(chunk_idx));
+                }
+
+                // Ensure chunk bytes hit stable storage before appending to `.resume.idx`.
+                file.sync_data()?;
+
+                if idx_file.is_none() {
+                    ensure_not_reparse_or_symlink(&idx_path)?;
+                    let f = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&idx_path)?;
+                    idx_file = Some(f);
+                }
+                let rec = encode_resume_idx_record(chunk_idx, chunk_len, &actual);
+                if let Some(ref mut idxf) = idx_file {
+                    idxf.write_all(&rec)?;
+                    idxf.sync_data()?;
+                }
+                Ok(actual)
+            })();
+            (file, idx_file, r)
+        })
+        .await
+        .map_err(|e| StorageError::Io(std::io::Error::other(e)))?;
+        self.file = Some(file_back);
+        self.idx_file = idx_back;
+        let actual = res?;
 
         if !bitmap_get(&self.meta.verified_chunks, chunk_idx) {
             bitmap_set(&mut self.meta.verified_chunks, chunk_idx);
         }
         self.meta.chunk_lens.insert(chunk_idx, chunk_len);
         self.meta.chunk_hashes.insert(chunk_idx, actual);
-
-        // Persist `.resume` atomically via temp file.
-        let encoded = serde_json::to_vec(&self.meta)
-            .map_err(|e| StorageError::Io(std::io::Error::other(e)))?;
-        let meta_tmp = self.meta_path.with_extension("resume.tmp");
-        std::fs::write(&meta_tmp, encoded)?;
-        std::fs::rename(&meta_tmp, &self.meta_path)?;
+        if end_offset > abs_offset {
+            record_written_interval(&mut self.written_intervals, abs_offset, end_offset);
+        }
+        self.committed_frontier = self.committed_frontier.max(end_offset);
         Ok(())
     }
 
@@ -281,135 +979,527 @@ impl FileSink for LocalFsFileSink {
         self.bytes_written
     }
 
+    fn own_reserved_bytes(&self) -> u64 {
+        self.reservation.reserved_bytes()
+    }
+
     async fn finalize(
         mut self: Box<Self>,
         final_total_size: u64,
         expected_file_digest: &[u8; 32],
     ) -> Result<FinalizedFile, StorageError> {
-        self.file.flush()?;
-        let actual_size = self.file.metadata()?.len();
-        if actual_size != final_total_size {
-            self.reservation.release();
-            return Err(StorageError::SizeMismatch {
-                expected: final_total_size,
-                actual: actual_size,
-            });
-        }
+        let mut file = self
+            .file
+            .take()
+            .ok_or_else(|| StorageError::Io(std::io::Error::other("sink file handle closed")))?;
+        let idx_file = self.idx_file.take();
+        let part_path = self.part_path.clone();
+        let meta_path = self.meta_path.clone();
+        let idx_path = self.idx_path.clone();
+        let raw_root = self.raw_root.clone();
+        let raw_dest_base = self.raw_dest_base.clone();
+        let dest_base = self.dest_base.clone();
+        let tmp_dir = self.tmp_dir.clone();
+        let safe_rel_path = self.safe_rel_path.clone();
+        let expected_hash = *expected_file_digest;
+        let rename_lock = self.rename_lock.clone();
+        let dedup_index = self.dedup_index.clone();
+        let dest_k = dest_key(self.destination).to_string();
+        let expected_total_size = self.expected_total_size;
+        let active_guard = self.active_guard.take();
 
-        // Verify whole-file BLAKE3 before atomic promotion.
-        self.file.seek(SeekFrom::Start(0))?;
-        let mut hasher = StreamHasher::new();
-        let mut buf = vec![0u8; 64 * 1024];
-        loop {
-            let n = self.file.read(&mut buf)?;
-            if n == 0 {
-                break;
+        let result = tokio::task::spawn_blocking(move || -> Result<FinalizedFile, StorageError> {
+            drop(idx_file);
+            file.flush()?;
+            if let Some(expected) = expected_total_size {
+                if expected != final_total_size {
+                    drop(file);
+                    remove_staging_files_if_safe(&part_path, &meta_path, &idx_path);
+                    return Err(StorageError::SizeMismatch {
+                        expected,
+                        actual: final_total_size,
+                    });
+                }
             }
-            hasher.update(&buf[..n]);
-        }
-        let actual_digest = hasher.finalize();
-        if &actual_digest != expected_file_digest {
-            self.reservation.release();
-            return Err(StorageError::FileHashMismatch);
-        }
+            let actual_size = file.metadata()?.len();
+            if actual_size != final_total_size {
+                drop(file);
+                remove_staging_files_if_safe(&part_path, &meta_path, &idx_path);
+                return Err(StorageError::SizeMismatch {
+                    expected: final_total_size,
+                    actual: actual_size,
+                });
+            }
 
-        // Close file handle before rename (required on Windows).
-        drop(self.file);
+            // Verify whole-file BLAKE3 before atomic promotion.
+            file.seek(SeekFrom::Start(0))?;
+            let mut hasher = StreamHasher::new();
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                let n = file.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+            let actual_digest = hasher.finalize();
+            if actual_digest != expected_hash {
+                drop(file);
+                remove_staging_files_if_safe(&part_path, &meta_path, &idx_path);
+                return Err(StorageError::FileHashMismatch);
+            }
 
-        // Verify destination parent path stays inside root and has no symlink escapes.
-        let target_candidate = self.dest_base.join(&self.safe_rel_path);
-        ensure_no_symlink_components(&self.dest_base, &self.safe_rel_path)?;
-        if let Some(parent) = target_candidate.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let canon_base = std::fs::canonicalize(&self.dest_base)?;
-        let parent_dir = target_candidate.parent().unwrap_or(&self.dest_base);
-        let canon_parent = std::fs::canonicalize(parent_dir)?;
-        let file_name = target_candidate
-            .file_name()
-            .ok_or_else(|| StorageError::PathRejected("missing filename".to_string()))?;
-        let check_target = canon_parent.join(file_name);
-        if !is_within_root(&canon_base, &check_target) {
-            self.reservation.release();
-            return Err(StorageError::SymlinkDetected(
-                check_target.display().to_string(),
-            ));
-        }
+            // Close file handle before move (required on Windows).
+            drop(file);
 
-        // Resolve collision without overwriting existing files.
-        let final_path = {
-            let _guard = self.rename_lock.lock().unwrap();
-            let chosen = resolve_unique_path(&canon_parent.join(file_name));
-            std::fs::rename(&self.part_path, &chosen)?;
-            chosen
-        };
-        let _ = std::fs::remove_file(&self.meta_path);
+            // Re-validate root, staging dir, staging files, and destination dir right before promotion.
+            ensure_not_reparse_or_symlink(&raw_root)?;
+            ensure_not_reparse_or_symlink(&raw_dest_base)?;
+            ensure_not_reparse_or_symlink(&tmp_dir)?;
+            ensure_not_reparse_or_symlink(&part_path)?;
+            ensure_not_reparse_or_symlink(&meta_path)?;
+            ensure_not_reparse_or_symlink(&idx_path)?;
 
-        self.dedup_index
-            .lock()
-            .unwrap()
-            .insert((dest_key(self.destination).to_string(), actual_digest));
+            let canon_root = std::fs::canonicalize(&raw_root)?;
+            let canon_base = std::fs::canonicalize(&dest_base)?;
+            let canon_raw_base = std::fs::canonicalize(&raw_dest_base)?;
+            if canon_raw_base != canon_base
+                || (canon_base != canon_root && !is_within_root(&canon_root, &canon_base))
+            {
+                return Err(StorageError::SymlinkDetected(
+                    raw_dest_base.display().to_string(),
+                ));
+            }
+            let canon_tmp = std::fs::canonicalize(&tmp_dir)?;
+            if !is_within_root(&canon_root, &canon_tmp) {
+                return Err(StorageError::SymlinkDetected(
+                    tmp_dir.display().to_string(),
+                ));
+            }
+            let canon_part = std::fs::canonicalize(&part_path)?;
+            if !is_within_root(&canon_tmp, &canon_part) {
+                return Err(StorageError::SymlinkDetected(
+                    part_path.display().to_string(),
+                ));
+            }
 
-        let final_name = final_path
-            .file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_default();
+            // Walk and create parent segments on the canonicalized `\\?\` base path,
+            // rejecting any symlink/junction/reparse point BEFORE creating nested directories.
+            let parent_rel = safe_rel_path.parent().unwrap_or_else(|| Path::new(""));
+            let file_name = safe_rel_path
+                .file_name()
+                .ok_or_else(|| StorageError::PathRejected("missing filename".to_string()))?;
 
-        self.reservation.release();
+            let mut cur = canon_base.clone();
+            for comp in parent_rel.components() {
+                let Component::Normal(seg) = comp else {
+                    return Err(StorageError::PathRejected(
+                        safe_rel_path.display().to_string(),
+                    ));
+                };
+                cur.push(seg);
+                if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+                    if is_reparse_or_symlink(&meta) {
+                        return Err(StorageError::SymlinkDetected(cur.display().to_string()));
+                    }
+                } else {
+                    match std::fs::create_dir(&cur) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                            let meta = std::fs::symlink_metadata(&cur)?;
+                            if is_reparse_or_symlink(&meta) {
+                                return Err(StorageError::SymlinkDetected(cur.display().to_string()));
+                            }
+                            if !meta.is_dir() {
+                                return Err(StorageError::PathRejected(cur.display().to_string()));
+                            }
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                let canon_cur = std::fs::canonicalize(&cur)?;
+                if !is_within_root(&canon_base, &canon_cur) {
+                    return Err(StorageError::SymlinkDetected(
+                        canon_cur.display().to_string(),
+                    ));
+                }
+                cur = canon_cur;
+            }
 
-        Ok(FinalizedFile {
-            final_path,
-            final_name,
-            bytes_received: final_total_size,
-            file_digest: actual_digest,
+            let target_path = cur.join(file_name);
+            if !is_within_root(&canon_base, &target_path) {
+                return Err(StorageError::SymlinkDetected(
+                    target_path.display().to_string(),
+                ));
+            }
+
+            // Atomically place into a unique non-existing path without ever overwriting files or dangling symlinks.
+            let final_path = {
+                let _guard = rename_lock.lock().unwrap();
+                move_non_replacing_unique(&part_path, &target_path)?
+            };
+            remove_staging_files_if_safe(&part_path, &meta_path, &idx_path);
+
+            dedup_index.lock().unwrap().insert((dest_k, actual_digest));
+
+            let final_name = final_path
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+
+            Ok(FinalizedFile {
+                final_path,
+                final_name,
+                bytes_received: final_total_size,
+                file_digest: actual_digest,
+            })
         })
+        .await
+        .map_err(|e| StorageError::Io(std::io::Error::other(e)))?;
+
+        drop(active_guard);
+        self.reservation.release();
+        result
     }
 
     async fn abort(mut self: Box<Self>, keep_for_resume: bool) -> Result<(), StorageError> {
-        let _ = self.file.flush();
-        drop(self.file);
-        if !keep_for_resume {
-            let _ = std::fs::remove_file(&self.part_path);
-            let _ = std::fs::remove_file(&self.meta_path);
-        }
+        let file = self.file.take();
+        let idx_file = self.idx_file.take();
+        let part_path = self.part_path.clone();
+        let meta_path = self.meta_path.clone();
+        let idx_path = self.idx_path.clone();
+        let active_guard = self.active_guard.take();
+        let _ = tokio::task::spawn_blocking(move || {
+            drop(idx_file);
+            if let Some(mut f) = file {
+                let _ = f.flush();
+                drop(f);
+            }
+            if !keep_for_resume {
+                remove_staging_files_if_safe(&part_path, &meta_path, &idx_path);
+            }
+        })
+        .await;
+        drop(active_guard);
         self.reservation.release();
         Ok(())
     }
 }
 
-/// Checks every existing path component beneath `base` to reject symlinks/junctions.
-fn ensure_no_symlink_components(base: &Path, rel: &Path) -> Result<(), StorageError> {
+/// Checks every existing path component beneath `base` to reject symlinks, junctions, and reparse points.
+fn ensure_no_reparse_components(base: &Path, rel: &Path) -> Result<(), StorageError> {
     let mut cur = base.to_path_buf();
     for comp in rel.components() {
         cur.push(comp);
-        if let Ok(meta) = std::fs::symlink_metadata(&cur) {
-            if meta.file_type().is_symlink() {
-                return Err(StorageError::SymlinkDetected(cur.display().to_string()));
-            }
-        }
+        ensure_not_reparse_or_symlink(&cur)?;
     }
     Ok(())
 }
 
-fn resolve_unique_path(path: &Path) -> PathBuf {
-    if !path.exists() {
-        return path.to_path_buf();
+fn build_collision_name(stem: &str, suffix: &str, ext: &str) -> String {
+    let reserved = suffix.encode_utf16().count() + ext.encode_utf16().count();
+    let max_stem = NTFS_MAX_SEGMENT_UTF16.saturating_sub(reserved);
+    let kept_stem = truncate_utf16(stem, max_stem);
+    format!("{kept_stem}{suffix}{ext}")
+}
+
+/// Atomically moves `src` to `dst` WITHOUT replacing an existing file or dangling symlink.
+#[cfg(windows)]
+fn move_no_replace(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+    let src_w: Vec<u16> = src
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let dst_w: Vec<u16> = dst
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // dwFlags = 0: NEVER pass MOVEFILE_REPLACE_EXISTING.
+    let ok = unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), 0) };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
     }
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let stem = path
+}
+
+#[cfg(any(target_os = "android", target_os = "linux"))]
+fn move_no_replace(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    const AT_FDCWD: i32 = -100;
+    const RENAME_NOREPLACE: u32 = 1;
+    const EEXIST: i32 = 17;
+    const ENOSYS: i32 = 38;
+    const EINVAL: i32 = 22;
+
+    #[cfg(target_arch = "aarch64")]
+    const SYS_RENAMEAT2: isize = 276;
+    #[cfg(target_arch = "x86_64")]
+    const SYS_RENAMEAT2: isize = 316;
+    #[cfg(target_arch = "arm")]
+    const SYS_RENAMEAT2: isize = 382;
+    #[cfg(target_arch = "x86")]
+    const SYS_RENAMEAT2: isize = 353;
+
+    extern "C" {
+        fn syscall(num: isize, ...) -> isize;
+    }
+
+    let src_c = CString::new(src.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "nul in src path"))?;
+    let dst_c = CString::new(dst.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "nul in dst path"))?;
+
+    // Android SELinux forbids `link(2)` (`hard_link`) on `app_data_file` (EACCES / os error 13).
+    // Use `renameat2(..., RENAME_NOREPLACE)` directly via `syscall` (API 26+ safe; atomic, no replace).
+    let rc = unsafe {
+        syscall(
+            SYS_RENAMEAT2,
+            AT_FDCWD,
+            src_c.as_ptr(),
+            AT_FDCWD,
+            dst_c.as_ptr(),
+            RENAME_NOREPLACE,
+        )
+    };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = std::io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(EEXIST) => Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            err,
+        )),
+        Some(ENOSYS | EINVAL) => {
+            // Fallback for older kernels/filesystems lacking RENAME_NOREPLACE (caller holds rename_lock
+            // and verified dst does not exist via symlink_metadata).
+            std::fs::rename(src, dst)
+        }
+        _ => Err(err),
+    }
+}
+
+#[cfg(all(not(windows), not(any(target_os = "android", target_os = "linux"))))]
+fn move_no_replace(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::hard_link(src, dst)?;
+    let _ = std::fs::remove_file(src);
+    Ok(())
+}
+
+fn is_already_exists_error(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::AlreadyExists || matches!(e.raw_os_error(), Some(80 | 183))
+}
+
+fn try_place_candidate(part_path: &Path, candidate: &Path) -> Result<bool, StorageError> {
+    match std::fs::symlink_metadata(candidate) {
+        Ok(meta) => {
+            if is_reparse_or_symlink(&meta) {
+                return Err(StorageError::SymlinkDetected(
+                    candidate.display().to_string(),
+                ));
+            }
+            return Ok(false);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(StorageError::Io(e)),
+    }
+
+    match move_no_replace(part_path, candidate) {
+        Ok(()) => Ok(true),
+        Err(e) if is_already_exists_error(&e) => {
+            // Re-check in case a symlink/reparse point appeared concurrently.
+            if let Ok(meta) = std::fs::symlink_metadata(candidate) {
+                if is_reparse_or_symlink(&meta) {
+                    return Err(StorageError::SymlinkDetected(
+                        candidate.display().to_string(),
+                    ));
+                }
+            }
+            Ok(false)
+        }
+        Err(e) => Err(StorageError::Io(e)),
+    }
+}
+
+fn move_non_replacing_unique(part_path: &Path, target_path: &Path) -> Result<PathBuf, StorageError> {
+    if try_place_candidate(part_path, target_path)? {
+        return Ok(target_path.to_path_buf());
+    }
+
+    let parent = target_path.parent().unwrap_or_else(|| Path::new("."));
+    let stem = target_path
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "file".to_string());
-    let ext = path
+    let ext = target_path
         .extension()
         .map(|s| format!(".{}", s.to_string_lossy()))
         .unwrap_or_default();
 
     for idx in 1..10_000u32 {
-        let candidate = parent.join(format!("{stem} ({idx}){ext}"));
-        if !candidate.exists() {
-            return candidate;
+        let candidate = parent.join(build_collision_name(&stem, &format!(" ({idx})"), &ext));
+        if try_place_candidate(part_path, &candidate)? {
+            return Ok(candidate);
         }
     }
-    parent.join(format!("{stem}-{}{ext}", uuid::Uuid::new_v4()))
+    let fallback = parent.join(build_collision_name(
+        &stem,
+        &format!("-{}", uuid::Uuid::new_v4()),
+        &ext,
+    ));
+    if try_place_candidate(part_path, &fallback)? {
+        return Ok(fallback);
+    }
+    Err(StorageError::Unavailable(format!(
+        "failed to allocate unique filename for {}",
+        target_path.display()
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn staging_stem_is_collision_free_and_bounded() {
+        let a = LocalFsReceiveStorage::staging_stem_for("peer-1", "批次一", 1);
+        let b = LocalFsReceiveStorage::staging_stem_for("peer-1", "批次二", 1);
+        let c = LocalFsReceiveStorage::staging_stem_for("peer-2", "批次一", 1);
+        let long = LocalFsReceiveStorage::staging_stem_for("peer-1", &"x".repeat(500), 42);
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+        assert!(long.len() <= 30);
+    }
+
+    #[test]
+    fn interval_accounting_ignores_duplicate_writes() {
+        let mut iv = Vec::new();
+        assert_eq!(record_written_interval(&mut iv, 0, 100), 100);
+        // Exact duplicate write contributes 0 new bytes.
+        assert_eq!(record_written_interval(&mut iv, 0, 100), 0);
+        // Partial overlap contributes only non-overlapping delta.
+        assert_eq!(record_written_interval(&mut iv, 50, 150), 50);
+        // Gap write then bridge.
+        assert_eq!(record_written_interval(&mut iv, 200, 300), 100);
+        assert_eq!(record_written_interval(&mut iv, 120, 220), 50);
+        assert_eq!(iv, vec![(0, 300)]);
+    }
+
+    #[tokio::test]
+    async fn duplicate_active_stem_rejected_and_refcount_preserves_protection() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = LocalFsReceiveStorage::new(dir.path().to_path_buf()).unwrap();
+        let ledger = crate::storage::VolumeSpaceLedger::new();
+        let info = crate::storage::VolumeSpaceInfo {
+            volume_key: "T:\\".into(),
+            total_bytes: 10 * crate::storage::GIB,
+            available_bytes: 10 * crate::storage::GIB,
+            is_system_volume: false,
+        };
+        let r1 = ledger
+            .reserve(
+                &info,
+                &crate::storage::SpaceRequest {
+                    total_size: Some(64),
+                    already_written_bytes: 0,
+                    is_duplicate_skip: false,
+                },
+                0,
+            )
+            .unwrap();
+        let r2 = ledger
+            .reserve(
+                &info,
+                &crate::storage::SpaceRequest {
+                    total_size: Some(64),
+                    already_written_bytes: 0,
+                    is_duplicate_skip: false,
+                },
+                0,
+            )
+            .unwrap();
+
+        let spec = FileOpenSpec {
+            batch_id: "dup".into(),
+            file_id: 1,
+            safe_rel_path: PathBuf::from("a.bin"),
+            total_size: Some(64),
+            destination: ReceiveDestination::Default,
+            dedup_hash: None,
+            resume_existing: false,
+        };
+        let sink1 = storage
+            .open_sink_for_peer("peer-a", spec.clone(), r1)
+            .await
+            .unwrap();
+        // Second concurrent open for same (peer, batch, file_id) must be rejected.
+        assert!(storage
+            .open_sink_for_peer("peer-a", spec, r2)
+            .await
+            .is_err());
+
+        // Refcount simulation: holding an extra guard keeps stem protected even after sink1 drops.
+        let stem = LocalFsReceiveStorage::staging_stem_for("peer-a", "dup", 1);
+        *storage.active_stems.lock().unwrap().get_mut(&stem).unwrap() += 1;
+        let extra = ActiveStemGuard {
+            active_stems: storage.active_stems.clone(),
+            stem: stem.clone(),
+        };
+        sink1.abort(true).await.unwrap();
+        assert!(storage.active_stems.lock().unwrap().contains_key(&stem));
+        drop(extra);
+        assert!(!storage.active_stems.lock().unwrap().contains_key(&stem));
+    }
+
+    #[tokio::test]
+    async fn unknown_size_sparse_offset_jump_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = LocalFsReceiveStorage::new(dir.path().to_path_buf()).unwrap();
+        let ledger = crate::storage::VolumeSpaceLedger::new();
+        let info = crate::storage::VolumeSpaceInfo {
+            volume_key: "T:\\".into(),
+            total_bytes: 10 * crate::storage::GIB,
+            available_bytes: 10 * crate::storage::GIB,
+            is_system_volume: false,
+        };
+        let r = ledger
+            .reserve(
+                &info,
+                &crate::storage::SpaceRequest {
+                    total_size: None,
+                    already_written_bytes: 0,
+                    is_duplicate_skip: false,
+                },
+                0,
+            )
+            .unwrap();
+        let mut sink = storage
+            .open_sink_for_peer(
+                "peer-u",
+                FileOpenSpec {
+                    batch_id: "unk".into(),
+                    file_id: 1,
+                    safe_rel_path: PathBuf::from("sparse.bin"),
+                    total_size: None,
+                    destination: ReceiveDestination::Default,
+                    dedup_hash: None,
+                    resume_existing: false,
+                },
+                r,
+            )
+            .await
+            .unwrap();
+        // Attempting to seek straight to 100 GiB on an UNKNOWN_SIZE stream must fail.
+        let err = sink.write_slice(100_000, 0, b"X").await.unwrap_err();
+        assert!(matches!(err, StorageError::PathRejected(_)));
+        sink.abort(false).await.unwrap();
+    }
 }

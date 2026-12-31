@@ -2,8 +2,8 @@ use super::record_io::{spawn_record_io, SessionWriter};
 use super::{BatchSendResult, FileSendOutcome, SendItem, SendSource};
 use crate::error::CoreError;
 use crate::storage::{
-    db::StateDb, FileOpenSpec, FileSink, ReceiveStorage, SpaceRequest, StorageError,
-    VolumeSpaceLedger,
+    db::{ReceivePolicy, StateDb, TransferHistoryRecord},
+    FileOpenSpec, FileSink, ReceiveStorage, SpaceRequest, StorageError, VolumeSpaceLedger,
 };
 use portallan_crypto::hash::StreamHasher;
 use portallan_crypto::identity::to_hex;
@@ -13,22 +13,135 @@ use portallan_proto::frame::{
     encode_stream_eof, Frame, FrameType, FLAG_AGENT_INBOX, FLAG_SOURCE_MCP, FLAG_UNKNOWN_SIZE,
 };
 use portallan_proto::message::{
-    bitmap_get, decode_cbor, encode_cbor, CancelReason, ChunkAckMsg, FileAcceptMsg, FileDoneMsg,
-    FileOpenMsg, FileTransferError, ReceiveDestination, RejectReason, StreamCancelMsg, TextAckMsg,
-    TextMsg, TransferAnswerMsg, TransferOfferMsg, TransferSource,
+    bitmap_get, decode_cbor, encode_cbor, CancelReason, ChunkAckMsg, DeviceKind, FileAcceptMsg,
+    FileDoneMsg, FileOpenMsg, FileTransferError, HelloMsg, ReceiveDestination, RejectReason,
+    StreamCancelMsg, TextAckMsg, TextMsg, TransferAnswerMsg, TransferOfferMsg, TransferSource,
 };
-use portallan_proto::sanitize::sanitize_relative_path;
+use portallan_proto::sanitize::{is_reserved_agent_inbox_segment, sanitize_relative_path};
 use portallan_proto::{
-    CHUNK_SIZE, MAX_INFLIGHT_STREAMS, SLICE_SIZE, UNKNOWN_SIZE_RECHECK_INTERVAL_BYTES,
+    CHUNK_SIZE, MAX_FRAME_PAYLOAD_LEN, MAX_INFLIGHT_STREAMS, MAX_SAFE_FILE_SIZE_BYTES,
+    PROTO_VERSION, SLICE_SIZE, UNKNOWN_SIZE_RECHECK_INTERVAL_BYTES,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Seek, SeekFrom};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::net::TcpStream;
-use tokio::sync::{broadcast, mpsc, oneshot, Mutex, Semaphore};
+use tokio::sync::{broadcast, mpsc, oneshot, Mutex, Notify, Semaphore};
 use tokio::task::JoinSet;
+
+const FILE_ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
+const CHUNK_ACK_TIMEOUT: Duration = Duration::from_secs(60);
+const FILE_DONE_TIMEOUT: Duration = Duration::from_secs(120);
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(25);
+const HEARTBEAT_DEAD_TIMEOUT: Duration = Duration::from_secs(75);
+const CANCELLED_STREAM_TTL: Duration = Duration::from_secs(60);
+const CANCELLED_STREAM_CAP: usize = 1024;
+const MAX_CONCURRENT_FINALIZES: usize = 4;
+const MAX_CONTROL_DETAIL_CHARS: usize = 512;
+const ACCEPTED_BATCHES_CAP: usize = 256;
+
+struct AcceptedBatches {
+    set: HashSet<String>,
+    order: VecDeque<String>,
+    cap: usize,
+}
+
+impl AcceptedBatches {
+    fn new(cap: usize) -> Self {
+        Self {
+            set: HashSet::new(),
+            order: VecDeque::new(),
+            cap,
+        }
+    }
+
+    fn insert(&mut self, batch_id: String) {
+        if self.set.contains(&batch_id) {
+            return;
+        }
+        if self.order.len() >= self.cap {
+            if let Some(evicted) = self.order.pop_front() {
+                self.set.remove(&evicted);
+            }
+        }
+        self.order.push_back(batch_id.clone());
+        self.set.insert(batch_id);
+    }
+
+    fn contains(&self, batch_id: &str) -> bool {
+        self.set.contains(batch_id)
+    }
+}
+
+/// Live check against `paired_devices.receive_policy`. Fails closed if missing, revoked,
+/// or not `ReceivePolicy::Auto`.
+fn check_receive_policy(db: &StateDb, peer_device_id: &str) -> Result<(), (RejectReason, &'static str)> {
+    match db.get_paired_device(peer_device_id) {
+        Ok(Some(rec)) if !rec.revoked => match rec.receive_policy {
+            ReceivePolicy::Auto => Ok(()),
+            ReceivePolicy::Ask => Err((
+                RejectReason::PolicyBlocked,
+                "approval required (ask policy)",
+            )),
+            ReceivePolicy::Reject => Err((
+                RejectReason::PolicyBlocked,
+                "rejected by receive policy",
+            )),
+        },
+        Ok(Some(_)) => Err((RejectReason::PolicyBlocked, "peer device revoked")),
+        Ok(None) => Err((RejectReason::PolicyBlocked, "peer device not paired")),
+        Err(_) => Err((
+            RejectReason::PolicyBlocked,
+            "failed to read peer receive policy",
+        )),
+    }
+}
+
+fn is_disk_full_io_error(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::StorageFull {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        // ERROR_HANDLE_DISK_FULL (39), ERROR_DISK_FULL (112)
+        return matches!(err.raw_os_error(), Some(39 | 112));
+    }
+    #[cfg(not(windows))]
+    {
+        // ENOSPC (28), EDQUOT (122)
+        return matches!(err.raw_os_error(), Some(28 | 122));
+    }
+}
+
+fn build_hello_msg(device_name: &str, device_kind: DeviceKind, listen_port: u16) -> HelloMsg {
+    HelloMsg {
+        proto_version: PROTO_VERSION,
+        device_name: device_name.to_string(),
+        device_kind,
+        chunk_size: CHUNK_SIZE as u32,
+        slice_size: SLICE_SIZE as u32,
+        max_inflight_streams: MAX_INFLIGHT_STREAMS as u16,
+        supports_resume: true,
+        supports_dedup: true,
+        supports_padding: true,
+        listen_port,
+        app_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+    }
+}
+
+fn truncate_control_detail(s: &str) -> String {
+    if s.chars().count() <= MAX_CONTROL_DETAIL_CHARS {
+        s.to_string()
+    } else {
+        let head: String = s.chars().take(MAX_CONTROL_DETAIL_CHARS).collect();
+        format!("{head}...")
+    }
+}
+
+type StreamWaiterEntry = (mpsc::Sender<OutboundStreamEvent>, Arc<AtomicBool>);
 
 /// Events emitted by the core engine for UI / MCP / integration tests.
 #[derive(Debug, Clone)]
@@ -75,6 +188,7 @@ struct IncomingStream {
     rel_path: String,
     destination: ReceiveDestination,
     source: TransferSource,
+    expected_total_size: Option<u64>,
     is_unknown_size: bool,
     bytes_since_space_check: u64,
     volume_key: String,
@@ -89,11 +203,17 @@ pub type ProgressCallback = Arc<dyn Fn(u32, u64) + Send + Sync>;
 pub struct ActiveSession {
     pub peer_device_id: String,
     writer: SessionWriter,
+    db: StateDb,
     next_stream_id: AtomicU32,
     offer_waiters: Arc<Mutex<HashMap<String, oneshot::Sender<TransferAnswerMsg>>>>,
-    stream_waiters: Arc<Mutex<HashMap<u32, mpsc::Sender<OutboundStreamEvent>>>>,
+    stream_waiters: Arc<Mutex<HashMap<u32, StreamWaiterEntry>>>,
     text_waiters: Arc<Mutex<HashMap<String, oneshot::Sender<TextAckMsg>>>>,
-    closed: Arc<std::sync::atomic::AtomicBool>,
+    closed: Arc<AtomicBool>,
+    superseded: Arc<AtomicBool>,
+    superseded_notify: Arc<Notify>,
+    peer_app_version: Arc<std::sync::RwLock<Option<String>>>,
+    peer_proto_version: Arc<std::sync::RwLock<Option<u8>>>,
+    hello_sent: Arc<AtomicBool>,
 }
 
 impl ActiveSession {
@@ -106,22 +226,57 @@ impl ActiveSession {
         db: StateDb,
         events: broadcast::Sender<NodeEvent>,
     ) -> Arc<Self> {
+        Self::spawn_with_initial_frame(
+            peer_device_id,
+            stream,
+            transport,
+            storage,
+            ledger,
+            db,
+            events,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_with_initial_frame(
+        peer_device_id: String,
+        stream: TcpStream,
+        transport: NoiseTransport,
+        storage: Arc<std::sync::RwLock<Arc<dyn ReceiveStorage>>>,
+        ledger: VolumeSpaceLedger,
+        db: StateDb,
+        events: broadcast::Sender<NodeEvent>,
+        mut initial_frame: Option<Frame>,
+    ) -> Arc<Self> {
         let (rh, wh) = stream.into_split();
         let (writer, mut incoming_rx) = spawn_record_io(rh, wh, transport);
 
         let offer_waiters = Arc::new(Mutex::new(HashMap::<String, oneshot::Sender<TransferAnswerMsg>>::new()));
-        let stream_waiters = Arc::new(Mutex::new(HashMap::<u32, mpsc::Sender<OutboundStreamEvent>>::new()));
+        let stream_waiters = Arc::new(Mutex::new(HashMap::<u32, StreamWaiterEntry>::new()));
         let text_waiters = Arc::new(Mutex::new(HashMap::<String, oneshot::Sender<TextAckMsg>>::new()));
-        let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let closed = Arc::new(AtomicBool::new(false));
+        let superseded = Arc::new(AtomicBool::new(false));
+        let superseded_notify = Arc::new(Notify::new());
+        let peer_app_version = Arc::new(std::sync::RwLock::new(None));
+        let peer_proto_version = Arc::new(std::sync::RwLock::new(None));
+        let hello_sent = Arc::new(AtomicBool::new(false));
+        let finalize_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_FINALIZES));
 
         let session = Arc::new(Self {
             peer_device_id: peer_device_id.clone(),
             writer: writer.clone(),
+            db: db.clone(),
             next_stream_id: AtomicU32::new(1),
             offer_waiters: offer_waiters.clone(),
             stream_waiters: stream_waiters.clone(),
             text_waiters: text_waiters.clone(),
             closed: closed.clone(),
+            superseded: superseded.clone(),
+            superseded_notify: superseded_notify.clone(),
+            peer_app_version: peer_app_version.clone(),
+            peer_proto_version: peer_proto_version.clone(),
+            hello_sent: hello_sent.clone(),
         });
 
         let _ = events.send(NodeEvent::PeerConnected {
@@ -130,18 +285,85 @@ impl ActiveSession {
 
         tokio::spawn(async move {
             let mut incoming_streams: HashMap<u32, IncomingStream> = HashMap::new();
-            while let Some(res) = incoming_rx.recv().await {
-                let frame = match res {
-                    Ok(f) => f,
-                    Err(_) => break,
+            let mut cancelled_streams: HashMap<u32, Instant> = HashMap::new();
+            let mut accepted_batches = AcceptedBatches::new(ACCEPTED_BATCHES_CAP);
+            let mut last_rx = Instant::now();
+            let mut hb_tick = tokio::time::interval_at(
+                tokio::time::Instant::now() + HEARTBEAT_INTERVAL,
+                HEARTBEAT_INTERVAL,
+            );
+            hb_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                if superseded.load(Ordering::SeqCst) {
+                    break;
+                }
+                let frame = match initial_frame.take() {
+                    Some(f) => f,
+                    None => {
+                        let res = tokio::select! {
+                            biased;
+                            _ = superseded_notify.notified() => break,
+                            _ = hb_tick.tick() => {
+                                let idle = last_rx.elapsed();
+                                if idle >= HEARTBEAT_DEAD_TIMEOUT {
+                                    tracing::debug!(
+                                        peer = %peer_device_id,
+                                        idle_secs = idle.as_secs(),
+                                        "closing stale session after missed heartbeats"
+                                    );
+                                    break;
+                                }
+                                if idle >= HEARTBEAT_INTERVAL {
+                                    let _ = writer
+                                        .send_ctrl(Frame::new(FrameType::Ping, 0, Vec::new()))
+                                        .await;
+                                }
+                                continue;
+                            }
+                            r = incoming_rx.recv() => match r {
+                                Some(v) => v,
+                                None => break,
+                            },
+                        };
+                        if superseded.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        match res {
+                            Ok(f) => f,
+                            Err(_) => break,
+                        }
+                    }
                 };
+                last_rx = Instant::now();
                 match frame.frame_type {
+                    FrameType::Hello => {
+                        if let Ok(h) = decode_cbor::<HelloMsg>(&frame.payload) {
+                            *peer_proto_version.write().unwrap() = Some(h.proto_version);
+                            *peer_app_version.write().unwrap() = h
+                                .app_version
+                                .filter(|v| !v.trim().is_empty() && v.len() <= 32);
+                            if !hello_sent.swap(true, Ordering::SeqCst) {
+                                let reply = build_hello_msg("", DeviceKind::Other, 0);
+                                if let Ok(p) = encode_cbor(&reply) {
+                                    if p.len() <= MAX_FRAME_PAYLOAD_LEN {
+                                        let _ = writer
+                                            .send_ctrl(Frame::new(FrameType::Hello, 0, p))
+                                            .await;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    FrameType::Pong => {}
                     FrameType::Rekey => {
                         let _ = events.send(NodeEvent::RekeyCompleted {
                             peer_device_id: peer_device_id.clone(),
                         });
                     }
                     FrameType::Ping => {
+                        if superseded.load(Ordering::SeqCst) {
+                            break;
+                        }
                         let _ = writer
                             .send_ctrl(Frame::new(FrameType::Pong, 0, frame.payload))
                             .await;
@@ -149,15 +371,34 @@ impl ActiveSession {
                     FrameType::Goodbye => break,
                     FrameType::TransferOffer => {
                         if let Ok(offer) = decode_cbor::<TransferOfferMsg>(&frame.payload) {
-                            let answer = TransferAnswerMsg {
-                                batch_id: offer.batch_id,
-                                accepted: true,
-                                reject_reason: None,
+                            let answer = match check_receive_policy(&db, &peer_device_id) {
+                                Ok(()) => {
+                                    accepted_batches.insert(offer.batch_id.clone());
+                                    TransferAnswerMsg {
+                                        batch_id: offer.batch_id,
+                                        accepted: true,
+                                        reject_reason: None,
+                                    }
+                                }
+                                Err((reason, detail)) => {
+                                    tracing::info!(
+                                        "blocking TransferOffer batch={} from {}: {detail}",
+                                        offer.batch_id,
+                                        peer_device_id
+                                    );
+                                    TransferAnswerMsg {
+                                        batch_id: offer.batch_id,
+                                        accepted: false,
+                                        reject_reason: Some(reason),
+                                    }
+                                }
                             };
                             if let Ok(p) = encode_cbor(&answer) {
-                                let _ = writer
-                                    .send_ctrl(Frame::new(FrameType::TransferAnswer, 0, p))
-                                    .await;
+                                if p.len() <= MAX_FRAME_PAYLOAD_LEN {
+                                    let _ = writer
+                                        .send_ctrl(Frame::new(FrameType::TransferAnswer, 0, p))
+                                        .await;
+                                }
                             }
                         }
                     }
@@ -171,20 +412,29 @@ impl ActiveSession {
                     FrameType::FileOpen => {
                         let cur_storage = storage.read().unwrap().clone();
                         handle_file_open(
+                            &peer_device_id,
                             frame.stream_id,
                             &frame.payload,
                             &writer,
+                            &db,
                             &cur_storage,
                             &ledger,
+                            &accepted_batches,
+                            &superseded,
                             &mut incoming_streams,
+                            &mut cancelled_streams,
                         )
                         .await;
                     }
                     FrameType::FileAccept => {
                         if let Ok(msg) = decode_cbor::<FileAcceptMsg>(&frame.payload) {
-                            if let Some(tx) = stream_waiters.lock().await.get(&frame.stream_id) {
-                                let _ = tx.send(OutboundStreamEvent::FileAccept(msg)).await;
-                            }
+                            dispatch_stream_event(
+                                &stream_waiters,
+                                &writer,
+                                frame.stream_id,
+                                OutboundStreamEvent::FileAccept(msg),
+                            )
+                            .await;
                         }
                     }
                     FrameType::DataSlice => {
@@ -210,9 +460,13 @@ impl ActiveSession {
                     }
                     FrameType::ChunkAck => {
                         if let Ok(msg) = decode_cbor::<ChunkAckMsg>(&frame.payload) {
-                            if let Some(tx) = stream_waiters.lock().await.get(&frame.stream_id) {
-                                let _ = tx.send(OutboundStreamEvent::ChunkAck(msg)).await;
-                            }
+                            dispatch_stream_event(
+                                &stream_waiters,
+                                &writer,
+                                frame.stream_id,
+                                OutboundStreamEvent::ChunkAck(msg),
+                            )
+                            .await;
                         }
                     }
                     FrameType::StreamEof => {
@@ -223,15 +477,20 @@ impl ActiveSession {
                             &writer,
                             &db,
                             &events,
+                            &finalize_sem,
                             &mut incoming_streams,
                         )
                         .await;
                     }
                     FrameType::FileDone => {
                         if let Ok(msg) = decode_cbor::<FileDoneMsg>(&frame.payload) {
-                            if let Some(tx) = stream_waiters.lock().await.get(&frame.stream_id) {
-                                let _ = tx.send(OutboundStreamEvent::FileDone(msg)).await;
-                            }
+                            dispatch_stream_event(
+                                &stream_waiters,
+                                &writer,
+                                frame.stream_id,
+                                OutboundStreamEvent::FileDone(msg),
+                            )
+                            .await;
                         }
                     }
                     FrameType::StreamCancel => {
@@ -242,29 +501,55 @@ impl ActiveSession {
                                     CancelReason::PeerDisconnected | CancelReason::Timeout
                                 );
                                 let _ = s.sink.abort(keep).await;
-                            } else if let Some(tx) =
-                                stream_waiters.lock().await.get(&frame.stream_id)
-                            {
-                                let _ = tx.send(OutboundStreamEvent::Cancel(msg)).await;
+                            } else {
+                                let dispatched = dispatch_stream_event(
+                                    &stream_waiters,
+                                    &writer,
+                                    frame.stream_id,
+                                    OutboundStreamEvent::Cancel(msg),
+                                )
+                                .await;
+                                if !dispatched {
+                                    // Record tombstone so a late FileOpen overtaken by StreamCancel cannot leak a sink.
+                                    record_cancelled_stream(&mut cancelled_streams, frame.stream_id);
+                                }
                             }
                         }
                     }
                     FrameType::TextMsg => {
                         if let Ok(msg) = decode_cbor::<TextMsg>(&frame.payload) {
-                            let ack = TextAckMsg {
-                                msg_id: msg.msg_id.clone(),
-                                accepted: true,
-                                copied: msg.as_clipboard,
+                            let ack = match check_receive_policy(&db, &peer_device_id) {
+                                Ok(()) => {
+                                    let _ = events.send(NodeEvent::TextReceived {
+                                        peer_device_id: peer_device_id.clone(),
+                                        msg_id: msg.msg_id.clone(),
+                                        text: msg.text,
+                                        as_clipboard: msg.as_clipboard,
+                                        source: msg.source,
+                                    });
+                                    TextAckMsg {
+                                        msg_id: msg.msg_id,
+                                        accepted: true,
+                                        copied: msg.as_clipboard,
+                                    }
+                                }
+                                Err((_, detail)) => {
+                                    tracing::info!(
+                                        "blocking TextMsg {} from {}: {detail}",
+                                        msg.msg_id,
+                                        peer_device_id
+                                    );
+                                    TextAckMsg {
+                                        msg_id: msg.msg_id,
+                                        accepted: false,
+                                        copied: false,
+                                    }
+                                }
                             };
-                            let _ = events.send(NodeEvent::TextReceived {
-                                peer_device_id: peer_device_id.clone(),
-                                msg_id: msg.msg_id,
-                                text: msg.text,
-                                as_clipboard: msg.as_clipboard,
-                                source: msg.source,
-                            });
                             if let Ok(p) = encode_cbor(&ack) {
-                                let _ = writer.send_ctrl(Frame::new(FrameType::TextAck, 0, p)).await;
+                                if p.len() <= MAX_FRAME_PAYLOAD_LEN {
+                                    let _ = writer.send_ctrl(Frame::new(FrameType::TextAck, 0, p)).await;
+                                }
                             }
                         }
                     }
@@ -287,9 +572,11 @@ impl ActiveSession {
             offer_waiters.lock().await.clear();
             stream_waiters.lock().await.clear();
             text_waiters.lock().await.clear();
-            let _ = events.send(NodeEvent::PeerDisconnected {
-                device_id: peer_device_id,
-            });
+            if !superseded.load(Ordering::SeqCst) {
+                let _ = events.send(NodeEvent::PeerDisconnected {
+                    device_id: peer_device_id,
+                });
+            }
         });
 
         session
@@ -297,6 +584,33 @@ impl ActiveSession {
 
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst)
+    }
+
+    pub fn peer_version(&self) -> (Option<String>, Option<u8>) {
+        (
+            self.peer_app_version.read().unwrap().clone(),
+            *self.peer_proto_version.read().unwrap(),
+        )
+    }
+
+    pub(crate) async fn send_hello(
+        &self,
+        device_name: &str,
+        device_kind: DeviceKind,
+        listen_port: u16,
+    ) {
+        if self.hello_sent.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let msg = build_hello_msg(device_name, device_kind, listen_port);
+        if let Ok(p) = encode_cbor(&msg) {
+            if p.len() <= MAX_FRAME_PAYLOAD_LEN {
+                let _ = self
+                    .writer
+                    .send_ctrl(Frame::new(FrameType::Hello, 0, p))
+                    .await;
+            }
+        }
     }
 
     pub async fn force_rekey(&self) -> Result<(), CoreError> {
@@ -313,6 +627,13 @@ impl ActiveSession {
         self.closed.store(true, Ordering::SeqCst);
     }
 
+    /// Marks this session as replaced by a newer session so it closes immediately without emitting `PeerDisconnected`.
+    pub async fn mark_superseded_and_close(&self) {
+        self.superseded.store(true, Ordering::SeqCst);
+        self.superseded_notify.notify_waiters();
+        self.close_gracefully().await;
+    }
+
     pub async fn send_text(
         &self,
         text: String,
@@ -320,27 +641,45 @@ impl ActiveSession {
         source: TransferSource,
     ) -> Result<TextAckMsg, CoreError> {
         let msg_id = uuid::Uuid::new_v4().to_string();
-        let (tx, rx) = oneshot::channel();
-        self.text_waiters.lock().await.insert(msg_id.clone(), tx);
         let msg = TextMsg {
-            msg_id,
+            msg_id: msg_id.clone(),
             text,
             as_clipboard,
             source,
         };
         let payload = encode_cbor(&msg)?;
+        if payload.len() > MAX_FRAME_PAYLOAD_LEN {
+            return Err(CoreError::InvalidArgument(format!(
+                "text message exceeds single-frame limit ({} > {MAX_FRAME_PAYLOAD_LEN} bytes)",
+                payload.len()
+            )));
+        }
+        let (tx, rx) = oneshot::channel();
+        self.text_waiters.lock().await.insert(msg_id.clone(), tx);
         let flags = if source == TransferSource::Mcp {
             FLAG_SOURCE_MCP
         } else {
             0
         };
-        self.writer
+        if let Err(e) = self
+            .writer
             .send_ctrl(Frame::new(FrameType::TextMsg, 0, payload).with_flags(flags))
-            .await?;
-        tokio::time::timeout(std::time::Duration::from_secs(10), rx)
             .await
-            .map_err(|_| CoreError::Timeout)?
-            .map_err(|_| CoreError::SessionClosed)
+        {
+            self.text_waiters.lock().await.remove(&msg_id);
+            return Err(e);
+        }
+        match tokio::time::timeout(Duration::from_secs(10), rx).await {
+            Ok(Ok(ack)) => Ok(ack),
+            Ok(Err(_)) => {
+                self.text_waiters.lock().await.remove(&msg_id);
+                Err(CoreError::SessionClosed)
+            }
+            Err(_) => {
+                self.text_waiters.lock().await.remove(&msg_id);
+                Err(CoreError::Timeout)
+            }
+        }
     }
 
     pub async fn send_batch(
@@ -377,14 +716,22 @@ impl ActiveSession {
         cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
         progress_cb: Option<ProgressCallback>,
     ) -> Result<BatchSendResult, CoreError> {
-        let total_known_bytes: u64 = items.iter().filter_map(|i| i.total_size).sum();
+        let total_known_bytes = items
+            .iter()
+            .filter_map(|i| i.total_size)
+            .try_fold(0u64, |acc, n| acc.checked_add(n))
+            .ok_or_else(|| CoreError::InvalidArgument("total_known_bytes overflow".to_string()))?;
         let has_unknown_size = items.iter().any(|i| i.total_size.is_none());
-
-        let (offer_tx, offer_rx) = oneshot::channel();
-        self.offer_waiters
-            .lock()
-            .await
-            .insert(batch_id.clone(), offer_tx);
+        let item_meta: HashMap<u32, (Option<u64>, Option<String>)> = items
+            .iter()
+            .map(|i| {
+                let local_path = match &i.source {
+                    SendSource::Path(p) => Some(p.to_string_lossy().to_string()),
+                    _ => None,
+                };
+                (i.file_id, (i.total_size, local_path))
+            })
+            .collect();
 
         let offer = TransferOfferMsg {
             batch_id: batch_id.clone(),
@@ -395,6 +742,18 @@ impl ActiveSession {
             source,
             note,
         };
+        let offer_payload = encode_cbor(&offer)?;
+        if offer_payload.len() > MAX_FRAME_PAYLOAD_LEN {
+            return Err(CoreError::InvalidArgument(format!(
+                "transfer offer exceeds single-frame limit ({} > {MAX_FRAME_PAYLOAD_LEN} bytes)",
+                offer_payload.len()
+            )));
+        }
+        let (offer_tx, offer_rx) = oneshot::channel();
+        self.offer_waiters
+            .lock()
+            .await
+            .insert(batch_id.clone(), offer_tx);
         let mut flags = 0u8;
         if destination == ReceiveDestination::AgentInbox {
             flags |= FLAG_AGENT_INBOX;
@@ -402,14 +761,26 @@ impl ActiveSession {
         if source == TransferSource::Mcp {
             flags |= FLAG_SOURCE_MCP;
         }
-        self.writer
-            .send_ctrl(Frame::new(FrameType::TransferOffer, 0, encode_cbor(&offer)?).with_flags(flags))
-            .await?;
-
-        let ans = tokio::time::timeout(std::time::Duration::from_secs(15), offer_rx)
+        if let Err(e) = self
+            .writer
+            .send_ctrl(Frame::new(FrameType::TransferOffer, 0, offer_payload).with_flags(flags))
             .await
-            .map_err(|_| CoreError::Timeout)?
-            .map_err(|_| CoreError::SessionClosed)?;
+        {
+            self.offer_waiters.lock().await.remove(&batch_id);
+            return Err(e);
+        }
+
+        let ans = match tokio::time::timeout(Duration::from_secs(15), offer_rx).await {
+            Ok(Ok(ans)) => ans,
+            Ok(Err(_)) => {
+                self.offer_waiters.lock().await.remove(&batch_id);
+                return Err(CoreError::SessionClosed);
+            }
+            Err(_) => {
+                self.offer_waiters.lock().await.remove(&batch_id);
+                return Err(CoreError::Timeout);
+            }
+        };
         if !ans.accepted {
             return Err(CoreError::TransferRejected(
                 ans.reject_reason.unwrap_or(RejectReason::UserRejected),
@@ -432,8 +803,12 @@ impl ActiveSession {
 
             join_set.spawn(async move {
                 let _permit = permit;
-                let (ev_tx, ev_rx) = mpsc::channel(32);
-                waiters.lock().await.insert(stream_id, ev_tx);
+                let (ev_tx, ev_rx) = mpsc::channel(64);
+                let ev_overflow = Arc::new(AtomicBool::new(false));
+                waiters
+                    .lock()
+                    .await
+                    .insert(stream_id, (ev_tx, ev_overflow.clone()));
                 let out = send_single_stream(
                     stream_id,
                     bid,
@@ -442,6 +817,7 @@ impl ActiveSession {
                     source,
                     writer,
                     ev_rx,
+                    ev_overflow,
                     hook,
                     cflag,
                     pcb,
@@ -466,6 +842,76 @@ impl ActiveSession {
             | FileSendOutcome::Failed { file_id, .. } => *file_id,
         });
 
+        // Persist outbound transfer history rows ("send") for every outcome.
+        let history_rows: Vec<TransferHistoryRecord> = outcomes
+            .iter()
+            .map(|o| {
+                let (file_id, rel_path, size_bytes, status, error) = match o {
+                    FileSendOutcome::Completed {
+                        file_id,
+                        rel_path,
+                        bytes_sent,
+                        ..
+                    } => {
+                        let known_sz = item_meta.get(file_id).and_then(|(s, _)| *s);
+                        (*file_id, rel_path.clone(), known_sz.unwrap_or(*bytes_sent), "completed", None)
+                    }
+                    FileSendOutcome::SkippedDuplicate { file_id, rel_path } => {
+                        let known_sz = item_meta.get(file_id).and_then(|(s, _)| *s).unwrap_or(0);
+                        (*file_id, rel_path.clone(), known_sz, "skipped_duplicate", None)
+                    }
+                    FileSendOutcome::Rejected {
+                        file_id,
+                        rel_path,
+                        reason,
+                    } => {
+                        let known_sz = item_meta.get(file_id).and_then(|(s, _)| *s).unwrap_or(0);
+                        (*file_id, rel_path.clone(), known_sz, "failed", Some(format!("{reason:?}")))
+                    }
+                    FileSendOutcome::Cancelled {
+                        file_id,
+                        rel_path,
+                        reason,
+                        ..
+                    } => {
+                        let known_sz = item_meta.get(file_id).and_then(|(s, _)| *s).unwrap_or(0);
+                        (*file_id, rel_path.clone(), known_sz, "cancelled", Some(reason.clone()))
+                    }
+                    FileSendOutcome::Failed {
+                        file_id,
+                        rel_path,
+                        error,
+                    } => {
+                        let known_sz = item_meta.get(file_id).and_then(|(s, _)| *s).unwrap_or(0);
+                        (*file_id, rel_path.clone(), known_sz, "failed", Some(format!("{error:?}")))
+                    }
+                };
+                let final_path = item_meta.get(&file_id).and_then(|(_, p)| p.clone());
+                TransferHistoryRecord {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    batch_id: batch_id.clone(),
+                    peer_device_id: self.peer_device_id.clone(),
+                    direction: "send".to_string(),
+                    rel_path,
+                    final_path,
+                    size_bytes,
+                    blake3_hex: None,
+                    source,
+                    destination,
+                    status: status.to_string(),
+                    error,
+                    created_at_unix: crate::storage::db::now_unix(),
+                }
+            })
+            .collect();
+        let db_clone = self.db.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            for rec in history_rows {
+                let _ = db_clone.record_history(&rec);
+            }
+        })
+        .await;
+
         Ok(BatchSendResult {
             batch_id,
             outcomes,
@@ -484,6 +930,7 @@ async fn send_single_stream(
     source: TransferSource,
     writer: SessionWriter,
     mut ev_rx: mpsc::Receiver<OutboundStreamEvent>,
+    ev_overflow: Arc<AtomicBool>,
     slice_hook: Option<SliceHook>,
     cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
     progress_cb: Option<ProgressCallback>,
@@ -522,8 +969,18 @@ async fn send_single_stream(
             },
         };
     };
+    if payload.len() > MAX_FRAME_PAYLOAD_LEN {
+        return FileSendOutcome::Failed {
+            file_id,
+            rel_path,
+            error: FileTransferError::PathRejected {
+                message: "FileOpen metadata exceeds single-frame limit".into(),
+            },
+        };
+    }
+    // Send FileOpen on ctrl_tx so it shares FIFO ordering with StreamCancel and precedes DataSlice.
     if writer
-        .send_data(Frame::new(FrameType::FileOpen, stream_id, payload).with_flags(flags))
+        .send_ctrl(Frame::new(FrameType::FileOpen, stream_id, payload).with_flags(flags))
         .await
         .is_err()
     {
@@ -536,9 +993,9 @@ async fn send_single_stream(
         };
     }
 
-    let accept = match ev_rx.recv().await {
-        Some(OutboundStreamEvent::FileAccept(a)) => a,
-        Some(OutboundStreamEvent::Cancel(c)) => {
+    let accept = match recv_stream_event_with_timeout(&mut ev_rx, FILE_ACCEPT_TIMEOUT, cancel_flag.as_deref()).await {
+        Ok(Some(OutboundStreamEvent::FileAccept(a))) => a,
+        Ok(Some(OutboundStreamEvent::Cancel(c))) => {
             return FileSendOutcome::Cancelled {
                 file_id,
                 rel_path,
@@ -547,20 +1004,69 @@ async fn send_single_stream(
                 reclaimable_orphan_bytes: c.reclaimable_orphan_bytes,
             };
         }
-        _ => {
+        Err(WaitAbort::Cancelled) => {
+            send_cancel(
+                &writer,
+                stream_id,
+                CancelReason::UserCancelled,
+                "cancelled by caller",
+                None,
+                None,
+            )
+            .await;
             return FileSendOutcome::Cancelled {
                 file_id,
                 rel_path,
-                reason: "no FileAccept received".into(),
+                reason: "cancelled by caller".into(),
+                shortfall_bytes: None,
+                reclaimable_orphan_bytes: None,
+            };
+        }
+        Err(WaitAbort::Timeout) => {
+            send_cancel(
+                &writer,
+                stream_id,
+                CancelReason::Timeout,
+                "timed out waiting for FileAccept",
+                None,
+                None,
+            )
+            .await;
+            return FileSendOutcome::Cancelled {
+                file_id,
+                rel_path,
+                reason: "timed out waiting for FileAccept".into(),
+                shortfall_bytes: None,
+                reclaimable_orphan_bytes: None,
+            };
+        }
+        _ => {
+            let reason = if ev_overflow.load(Ordering::SeqCst) {
+                "stream event queue overflowed (receiver flooded events)"
+            } else {
+                "no FileAccept received"
+            };
+            return FileSendOutcome::Cancelled {
+                file_id,
+                rel_path,
+                reason: reason.into(),
                 shortfall_bytes: None,
                 reclaimable_orphan_bytes: None,
             };
         }
     };
 
-    let verified_bitmap = match accept {
-        FileAcceptMsg::AcceptNew => Vec::new(),
-        FileAcceptMsg::Resume { verified_chunks, .. } => verified_chunks,
+    let (verified_bitmap, resumed_bytes) = match accept {
+        FileAcceptMsg::AcceptNew => (Vec::new(), 0u64),
+        FileAcceptMsg::Resume {
+            verified_chunks,
+            already_written_bytes,
+        } => {
+            let clamped = item
+                .total_size
+                .map_or(already_written_bytes, |ts| already_written_bytes.min(ts));
+            (verified_chunks, clamped)
+        }
         FileAcceptMsg::SkipDuplicate => {
             return FileSendOutcome::SkippedDuplicate { file_id, rel_path };
         }
@@ -576,7 +1082,14 @@ async fn send_single_stream(
     // Stream logical 1 MiB chunks split into exact 32 KiB slices (32 slices per full chunk).
     let mut file_hasher = StreamHasher::new();
     let mut total_bytes = 0u64;
+    // `bytes_sent` tracks wire bytes transmitted on this attempt; `progress_bytes` tracks cumulative file progress.
     let mut bytes_sent = 0u64;
+    let mut progress_bytes = resumed_bytes;
+    if progress_bytes > 0 {
+        if let Some(ref cb) = progress_cb {
+            cb(file_id, progress_bytes);
+        }
+    }
     let mut chunk_idx = 0u32;
 
     let mut chunk_buf = vec![0u8; CHUNK_SIZE];
@@ -584,6 +1097,15 @@ async fn send_single_stream(
         SendSource::Path(p) => match std::fs::File::open(p) {
             Ok(f) => Some(f),
             Err(e) => {
+                send_cancel(
+                    &writer,
+                    stream_id,
+                    CancelReason::ProtocolError,
+                    &e.to_string(),
+                    None,
+                    None,
+                )
+                .await;
                 return FileSendOutcome::Failed {
                     file_id,
                     rel_path,
@@ -598,12 +1120,73 @@ async fn send_single_stream(
     let mut mem_offset = 0usize;
 
     loop {
+        if cancel_flag
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::SeqCst))
+        {
+            send_cancel(
+                &writer,
+                stream_id,
+                CancelReason::UserCancelled,
+                "cancelled by caller",
+                None,
+                None,
+            )
+            .await;
+            return FileSendOutcome::Cancelled {
+                file_id,
+                rel_path,
+                reason: "cancelled by caller".into(),
+                shortfall_bytes: None,
+                reclaimable_orphan_bytes: None,
+            };
+        }
+
         let n = match &item.source {
             SendSource::Path(_) => {
-                let f = file_reader.as_mut().unwrap();
-                match read_full_chunk_sync(f, &mut chunk_buf) {
+                let mut f = file_reader.take().unwrap();
+                let mut buf = std::mem::take(&mut chunk_buf);
+                let (f_back, buf_back, read_res) =
+                    match tokio::task::spawn_blocking(move || {
+                        let r = read_full_chunk_sync(&mut f, &mut buf);
+                        (f, buf, r)
+                    })
+                    .await
+                    {
+                        Ok(t) => t,
+                        Err(e) => {
+                            send_cancel(
+                                &writer,
+                                stream_id,
+                                CancelReason::ProtocolError,
+                                &e.to_string(),
+                                None,
+                                None,
+                            )
+                            .await;
+                            return FileSendOutcome::Failed {
+                                file_id,
+                                rel_path,
+                                error: FileTransferError::StorageIo {
+                                    message: e.to_string(),
+                                },
+                            };
+                        }
+                    };
+                file_reader = Some(f_back);
+                chunk_buf = buf_back;
+                match read_res {
                     Ok(n) => n,
                     Err(e) => {
+                        send_cancel(
+                            &writer,
+                            stream_id,
+                            CancelReason::ProtocolError,
+                            &e.to_string(),
+                            None,
+                            None,
+                        )
+                        .await;
                         return FileSendOutcome::Failed {
                             file_id,
                             rel_path,
@@ -615,10 +1198,48 @@ async fn send_single_stream(
                 }
             }
             SendSource::OpenFile { file } => {
-                let mut f = file.lock().unwrap();
-                match read_full_chunk_sync(&mut f, &mut chunk_buf) {
+                let file_arc = file.clone();
+                let mut buf = std::mem::take(&mut chunk_buf);
+                let (buf_back, read_res) = match tokio::task::spawn_blocking(move || {
+                    let mut f = file_arc.lock().unwrap();
+                    let r = read_full_chunk_sync(&mut f, &mut buf);
+                    (buf, r)
+                })
+                .await
+                {
+                    Ok(t) => t,
+                    Err(e) => {
+                        send_cancel(
+                            &writer,
+                            stream_id,
+                            CancelReason::ProtocolError,
+                            &e.to_string(),
+                            None,
+                            None,
+                        )
+                        .await;
+                        return FileSendOutcome::Failed {
+                            file_id,
+                            rel_path,
+                            error: FileTransferError::StorageIo {
+                                message: e.to_string(),
+                            },
+                        };
+                    }
+                };
+                chunk_buf = buf_back;
+                match read_res {
                     Ok(n) => n,
                     Err(e) => {
+                        send_cancel(
+                            &writer,
+                            stream_id,
+                            CancelReason::ProtocolError,
+                            &e.to_string(),
+                            None,
+                            None,
+                        )
+                        .await;
                         return FileSendOutcome::Failed {
                             file_id,
                             rel_path,
@@ -644,6 +1265,15 @@ async fn send_single_stream(
                 match read_full_chunk_async(guard.as_mut(), &mut chunk_buf).await {
                     Ok(n) => n,
                     Err(e) => {
+                        send_cancel(
+                            &writer,
+                            stream_id,
+                            CancelReason::ProtocolError,
+                            &e.to_string(),
+                            None,
+                            None,
+                        )
+                        .await;
                         return FileSendOutcome::Failed {
                             file_id,
                             rel_path,
@@ -739,8 +1369,12 @@ async fn send_single_stream(
             }
             slice_offset += take;
             bytes_sent = bytes_sent.saturating_add(take as u64);
+            progress_bytes = progress_bytes.saturating_add(take as u64);
+            if let Some(ts) = item.total_size {
+                progress_bytes = progress_bytes.min(ts);
+            }
             if let Some(ref cb) = progress_cb {
-                cb(file_id, bytes_sent);
+                cb(file_id, progress_bytes);
             }
         }
 
@@ -765,13 +1399,13 @@ async fn send_single_stream(
             };
         }
 
-        // Wait for chunk ack / cancel so disk_full cancels promptly on unknown-length streams.
+        // Wait for chunk ack / cancel with timeout so stalled receivers never deadlock permits.
         loop {
-            match ev_rx.recv().await {
-                Some(OutboundStreamEvent::ChunkAck(ack)) if ack.chunk_idx == chunk_idx && ack.ok => {
+            match recv_stream_event_with_timeout(&mut ev_rx, CHUNK_ACK_TIMEOUT, cancel_flag.as_deref()).await {
+                Ok(Some(OutboundStreamEvent::ChunkAck(ack))) if ack.chunk_idx == chunk_idx && ack.ok => {
                     break;
                 }
-                Some(OutboundStreamEvent::Cancel(c)) => {
+                Ok(Some(OutboundStreamEvent::Cancel(c))) => {
                     return FileSendOutcome::Cancelled {
                         file_id,
                         rel_path,
@@ -780,18 +1414,59 @@ async fn send_single_stream(
                         reclaimable_orphan_bytes: c.reclaimable_orphan_bytes,
                     };
                 }
-                Some(OutboundStreamEvent::FileDone(done)) if !done.ok => {
+                Ok(Some(OutboundStreamEvent::FileDone(done))) if !done.ok => {
                     return FileSendOutcome::Failed {
                         file_id,
                         rel_path,
                         error: done.error.unwrap_or(FileTransferError::HashMismatch),
                     };
                 }
-                None => {
+                Ok(None) => {
+                    let reason = if ev_overflow.load(Ordering::SeqCst) {
+                        "stream event queue overflowed (receiver flooded events)"
+                    } else {
+                        "connection closed waiting for chunk ack"
+                    };
                     return FileSendOutcome::Cancelled {
                         file_id,
                         rel_path,
-                        reason: "connection closed waiting for chunk ack".into(),
+                        reason: reason.into(),
+                        shortfall_bytes: None,
+                        reclaimable_orphan_bytes: None,
+                    };
+                }
+                Err(WaitAbort::Cancelled) => {
+                    send_cancel(
+                        &writer,
+                        stream_id,
+                        CancelReason::UserCancelled,
+                        "cancelled by caller",
+                        None,
+                        None,
+                    )
+                    .await;
+                    return FileSendOutcome::Cancelled {
+                        file_id,
+                        rel_path,
+                        reason: "cancelled by caller".into(),
+                        shortfall_bytes: None,
+                        reclaimable_orphan_bytes: None,
+                    };
+                }
+                Err(WaitAbort::Timeout) => {
+                    send_cancel(
+                        &writer,
+                        stream_id,
+                        CancelReason::Timeout,
+                        "timed out waiting for ChunkAck",
+                        None,
+                        None,
+                    )
+                    .await;
+                    return FileSendOutcome::Cancelled {
+                        file_id,
+                        rel_path,
+                        reason: "timed out waiting for ChunkAck".into(),
                         shortfall_bytes: None,
                         reclaimable_orphan_bytes: None,
                     };
@@ -823,8 +1498,8 @@ async fn send_single_stream(
     }
 
     loop {
-        match ev_rx.recv().await {
-            Some(OutboundStreamEvent::FileDone(done)) => {
+        match recv_stream_event_with_timeout(&mut ev_rx, FILE_DONE_TIMEOUT, cancel_flag.as_deref()).await {
+            Ok(Some(OutboundStreamEvent::FileDone(done))) => {
                 if done.ok {
                     return FileSendOutcome::Completed {
                         file_id,
@@ -840,7 +1515,7 @@ async fn send_single_stream(
                     };
                 }
             }
-            Some(OutboundStreamEvent::Cancel(c)) => {
+            Ok(Some(OutboundStreamEvent::Cancel(c))) => {
                 return FileSendOutcome::Cancelled {
                     file_id,
                     rel_path,
@@ -849,11 +1524,52 @@ async fn send_single_stream(
                     reclaimable_orphan_bytes: c.reclaimable_orphan_bytes,
                 };
             }
-            None => {
+            Ok(None) => {
+                let reason = if ev_overflow.load(Ordering::SeqCst) {
+                    "stream event queue overflowed (receiver flooded events)"
+                } else {
+                    "connection closed waiting for FileDone"
+                };
                 return FileSendOutcome::Cancelled {
                     file_id,
                     rel_path,
-                    reason: "connection closed waiting for FileDone".into(),
+                    reason: reason.into(),
+                    shortfall_bytes: None,
+                    reclaimable_orphan_bytes: None,
+                };
+            }
+            Err(WaitAbort::Cancelled) => {
+                send_cancel(
+                    &writer,
+                    stream_id,
+                    CancelReason::UserCancelled,
+                    "cancelled by caller",
+                    None,
+                    None,
+                )
+                .await;
+                return FileSendOutcome::Cancelled {
+                    file_id,
+                    rel_path,
+                    reason: "cancelled by caller".into(),
+                    shortfall_bytes: None,
+                    reclaimable_orphan_bytes: None,
+                };
+            }
+            Err(WaitAbort::Timeout) => {
+                send_cancel(
+                    &writer,
+                    stream_id,
+                    CancelReason::Timeout,
+                    "timed out waiting for FileDone",
+                    None,
+                    None,
+                )
+                .await;
+                return FileSendOutcome::Cancelled {
+                    file_id,
+                    rel_path,
+                    reason: "timed out waiting for FileDone".into(),
                     shortfall_bytes: None,
                     reclaimable_orphan_bytes: None,
                 };
@@ -906,40 +1622,204 @@ pub fn compute_file_blake3(path: &std::path::Path) -> std::io::Result<[u8; 32]> 
     Ok(hasher.finalize())
 }
 
+enum WaitAbort {
+    Cancelled,
+    Timeout,
+}
+
+async fn recv_stream_event_with_timeout(
+    ev_rx: &mut mpsc::Receiver<OutboundStreamEvent>,
+    total_timeout: Duration,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<Option<OutboundStreamEvent>, WaitAbort> {
+    let deadline = Instant::now() + total_timeout;
+    loop {
+        if cancel_flag.is_some_and(|f| f.load(Ordering::SeqCst)) {
+            return Err(WaitAbort::Cancelled);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(WaitAbort::Timeout);
+        }
+        let step = (deadline - now).min(Duration::from_millis(500));
+        match tokio::time::timeout(step, ev_rx.recv()).await {
+            Ok(ev) => return Ok(ev),
+            Err(_) => continue,
+        }
+    }
+}
+
+async fn dispatch_stream_event(
+    stream_waiters: &Arc<Mutex<HashMap<u32, StreamWaiterEntry>>>,
+    writer: &SessionWriter,
+    stream_id: u32,
+    ev: OutboundStreamEvent,
+) -> bool {
+    let entry_opt = stream_waiters.lock().await.get(&stream_id).cloned();
+    let Some((tx, ov_flag)) = entry_opt else {
+        return false;
+    };
+    match tx.try_send(ev) {
+        Ok(()) => true,
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            tracing::warn!("stream {stream_id} event queue full; cancelling stream to prevent HOL deadlock");
+            ov_flag.store(true, Ordering::SeqCst);
+            stream_waiters.lock().await.remove(&stream_id);
+            send_cancel(
+                writer,
+                stream_id,
+                CancelReason::ProtocolError,
+                "receiver flooded stream event queue",
+                None,
+                None,
+            )
+            .await;
+            true
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => {
+            stream_waiters.lock().await.remove(&stream_id);
+            false
+        }
+    }
+}
+
+fn record_cancelled_stream(cancelled: &mut HashMap<u32, Instant>, stream_id: u32) {
+    let now = Instant::now();
+    cancelled.retain(|_, ts| now.duration_since(*ts) < CANCELLED_STREAM_TTL);
+    if cancelled.len() >= CANCELLED_STREAM_CAP {
+        if let Some(oldest) = cancelled.iter().min_by_key(|(_, ts)| *ts).map(|(k, _)| *k) {
+            cancelled.remove(&oldest);
+        }
+    }
+    cancelled.insert(stream_id, now);
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn handle_file_open(
+    peer_device_id: &str,
     stream_id: u32,
     payload: &[u8],
     writer: &SessionWriter,
+    db: &StateDb,
     storage: &Arc<dyn ReceiveStorage>,
     ledger: &VolumeSpaceLedger,
+    accepted_batches: &AcceptedBatches,
+    superseded: &AtomicBool,
     incoming_streams: &mut HashMap<u32, IncomingStream>,
+    cancelled_streams: &mut HashMap<u32, Instant>,
 ) {
+    // Drop late FileOpen if StreamCancel arrived first (tombstone check).
+    let now = Instant::now();
+    cancelled_streams.retain(|_, ts| now.duration_since(*ts) < CANCELLED_STREAM_TTL);
+    if cancelled_streams.remove(&stream_id).is_some() {
+        return;
+    }
+
     let Ok(open) = decode_cbor::<FileOpenMsg>(payload) else {
         return;
     };
     let send_accept = |msg: FileAcceptMsg| {
         let w = writer.clone();
         async move {
-            if let Ok(p) = encode_cbor(&msg) {
-                let _ = w
-                    .send_ctrl(Frame::new(FrameType::FileAccept, stream_id, p))
-                    .await;
+            match encode_cbor(&msg) {
+                Ok(p) if p.len() <= MAX_FRAME_PAYLOAD_LEN => {
+                    let _ = w
+                        .send_ctrl(Frame::new(FrameType::FileAccept, stream_id, p))
+                        .await;
+                }
+                Ok(p) => {
+                    tracing::error!(
+                        "FileAccept payload ({} bytes) exceeds MAX_FRAME_PAYLOAD_LEN ({MAX_FRAME_PAYLOAD_LEN}) on stream {stream_id}",
+                        p.len()
+                    );
+                }
+                Err(e) => {
+                    tracing::error!("failed to encode FileAccept on stream {stream_id}: {e}");
+                }
             }
         }
     };
+
+    // Enforce live receive policy on every FileOpen before touching storage or dedup.
+    if let Err((reason, detail)) = check_receive_policy(db, peer_device_id) {
+        tracing::info!(
+            "blocking FileOpen batch={} stream={stream_id} from {}: {detail}",
+            open.batch_id,
+            peer_device_id
+        );
+        send_accept(FileAcceptMsg::Reject { reason }).await;
+        return;
+    }
+
+    // Reject offerless FileOpen whose batch_id was never accepted via TransferOffer.
+    if !accepted_batches.contains(&open.batch_id) {
+        tracing::info!(
+            "rejecting offerless FileOpen batch={} stream={stream_id} from {}",
+            open.batch_id,
+            peer_device_id
+        );
+        send_accept(FileAcceptMsg::Reject {
+            reason: RejectReason::PolicyBlocked,
+        })
+        .await;
+        return;
+    }
+
+    // Reject duplicate open on an active stream_id and enforce receiver concurrency cap.
+    if incoming_streams.contains_key(&stream_id) {
+        send_accept(FileAcceptMsg::Reject {
+            reason: RejectReason::InvalidPath {
+                message: format!("stream {stream_id} is already open"),
+            },
+        })
+        .await;
+        return;
+    }
+    if incoming_streams.len() >= MAX_INFLIGHT_STREAMS {
+        send_accept(FileAcceptMsg::Reject {
+            reason: RejectReason::StorageUnavailable {
+                message: format!("too many concurrent incoming streams (max {MAX_INFLIGHT_STREAMS})"),
+            },
+        })
+        .await;
+        return;
+    }
+
+    if open.total_size.is_some_and(|s| s > MAX_SAFE_FILE_SIZE_BYTES) {
+        send_accept(FileAcceptMsg::Reject {
+            reason: RejectReason::InvalidPath {
+                message: "declared file size exceeds protocol safety limit".to_string(),
+            },
+        })
+        .await;
+        return;
+    }
 
     let safe_rel = match sanitize_relative_path(&open.rel_path) {
         Ok(p) => p,
         Err(e) => {
             send_accept(FileAcceptMsg::Reject {
                 reason: RejectReason::InvalidPath {
-                    message: e.to_string(),
+                    message: truncate_control_detail(&e.to_string()),
                 },
             })
             .await;
             return;
         }
     };
+
+    // Enforce hard isolation: ReceiveDestination::Default may never target `agent-inbox/`.
+    if open.destination == ReceiveDestination::Default && is_reserved_agent_inbox_segment(&safe_rel)
+    {
+        send_accept(FileAcceptMsg::Reject {
+            reason: RejectReason::InvalidPath {
+                message: "destination 'default' cannot write into reserved 'agent-inbox/' directory"
+                    .to_string(),
+            },
+        })
+        .await;
+        return;
+    }
 
     if let Some(ref dedup_hash) = open.dedup_hash {
         if storage
@@ -952,11 +1832,55 @@ async fn handle_file_open(
         }
     }
 
-    let resume = storage
-        .probe_resume(&open.batch_id, open.file_id, open.destination, &safe_rel)
+    let resume = match storage
+        .probe_resume_for_peer(
+            peer_device_id,
+            &open.batch_id,
+            open.file_id,
+            open.destination,
+            &safe_rel,
+            open.total_size,
+        )
         .await
-        .ok()
-        .flatten();
+    {
+        Ok(r) => r,
+        Err(e @ (StorageError::SymlinkDetected(_) | StorageError::PathRejected(_))) => {
+            send_accept(FileAcceptMsg::Reject {
+                reason: RejectReason::InvalidPath {
+                    message: truncate_control_detail(&e.to_string()),
+                },
+            })
+            .await;
+            return;
+        }
+        Err(_) => None,
+    };
+
+    // Ensure the CBOR-encoded Resume bitmap fits in a single frame; otherwise restart cleanly
+    // with AcceptNew so the sender never hangs waiting on a dropped FileAccept frame.
+    let resume = match resume {
+        Some(r) => {
+            let candidate = FileAcceptMsg::Resume {
+                verified_chunks: r.verified_chunks.clone(),
+                already_written_bytes: r.already_written_bytes,
+            };
+            match encode_cbor(&candidate) {
+                Ok(p) if p.len() <= MAX_FRAME_PAYLOAD_LEN => Some(r),
+                Ok(p) => {
+                    tracing::warn!(
+                        "resume bitmap CBOR payload ({} bytes) exceeds frame limit ({MAX_FRAME_PAYLOAD_LEN}); restarting stream cleanly",
+                        p.len()
+                    );
+                    None
+                }
+                Err(e) => {
+                    tracing::warn!("failed to encode resume bitmap ({e}); restarting stream cleanly");
+                    None
+                }
+            }
+        }
+        None => None,
+    };
     let already_written_bytes = resume.as_ref().map_or(0, |r| r.already_written_bytes);
 
     let space_info = match storage.query_space() {
@@ -964,7 +1888,7 @@ async fn handle_file_open(
         Err(e) => {
             send_accept(FileAcceptMsg::Reject {
                 reason: RejectReason::StorageUnavailable {
-                    message: e.to_string(),
+                    message: truncate_control_detail(&e.to_string()),
                 },
             })
             .await;
@@ -1005,21 +1929,29 @@ async fn handle_file_open(
         dedup_hash: open.dedup_hash,
         resume_existing: resume.is_some(),
     };
-    let sink = match storage.open_sink(spec, reservation).await {
+    let sink = match storage.open_sink_for_peer(peer_device_id, spec, reservation).await {
         Ok(s) => s,
         Err(e) => {
             let reason = match e {
                 StorageError::SymlinkDetected(m) | StorageError::PathRejected(m) => {
-                    RejectReason::InvalidPath { message: m }
+                    RejectReason::InvalidPath {
+                        message: truncate_control_detail(&m),
+                    }
                 }
                 other => RejectReason::StorageUnavailable {
-                    message: other.to_string(),
+                    message: truncate_control_detail(&other.to_string()),
                 },
             };
             send_accept(FileAcceptMsg::Reject { reason }).await;
             return;
         }
     };
+
+    // If session was superseded while opening the sink, abort immediately without replying FileAccept.
+    if superseded.load(Ordering::SeqCst) {
+        let _ = sink.abort(true).await;
+        return;
+    }
 
     let reply = if let Some(r) = resume {
         FileAcceptMsg::Resume {
@@ -1039,6 +1971,7 @@ async fn handle_file_open(
             rel_path: open.rel_path,
             destination: open.destination,
             source: open.source,
+            expected_total_size: open.total_size,
             is_unknown_size: open.total_size.is_none(),
             bytes_since_space_check: 0,
             volume_key: space_info.volume_key,
@@ -1070,19 +2003,66 @@ async fn handle_data_slice(
         return;
     };
 
-    if let Err(e) = st.sink.write_slice(chunk_idx, slice_offset, data).await {
+    let end_opt = (chunk_idx as u64)
+        .checked_mul(CHUNK_SIZE as u64)
+        .and_then(|o| o.checked_add(slice_offset as u64))
+        .and_then(|o| o.checked_add(data.len() as u64));
+    if end_opt.is_none_or(|e| e > MAX_SAFE_FILE_SIZE_BYTES) {
         let st = incoming_streams.remove(&stream_id).unwrap();
         let _ = st.sink.abort(false).await;
-        let orphans = storage.reclaimable_orphan_bytes().unwrap_or(0);
         send_cancel(
             writer,
             stream_id,
-            CancelReason::DiskFull,
-            &e.to_string(),
-            Some(0),
-            Some(orphans),
+            CancelReason::ProtocolError,
+            "data slice exceeds protocol safe file size",
+            None,
+            None,
         )
         .await;
+        return;
+    }
+
+    if let Some(expected) = st.expected_total_size {
+        if end_opt.is_none_or(|e| e > expected) {
+            let st = incoming_streams.remove(&stream_id).unwrap();
+            let _ = st.sink.abort(false).await;
+            send_cancel(
+                writer,
+                stream_id,
+                CancelReason::ProtocolError,
+                "data slice exceeds declared file size",
+                None,
+                None,
+            )
+            .await;
+            return;
+        }
+    }
+
+    if let Err(e) = st.sink.write_slice(chunk_idx, slice_offset, data).await {
+        let st = incoming_streams.remove(&stream_id).unwrap();
+        let _ = st.sink.abort(false).await;
+        let (reason, shortfall, orphans) = match &e {
+            StorageError::DiskFull {
+                shortfall_bytes,
+                reclaimable_orphan_bytes,
+                ..
+            } => (
+                CancelReason::DiskFull,
+                Some(*shortfall_bytes),
+                Some(*reclaimable_orphan_bytes),
+            ),
+            StorageError::Io(io_err) if is_disk_full_io_error(io_err) => (
+                CancelReason::DiskFull,
+                Some(0),
+                Some(storage.reclaimable_orphan_bytes().unwrap_or(0)),
+            ),
+            StorageError::PathRejected(_)
+            | StorageError::SizeMismatch { .. }
+            | StorageError::SymlinkDetected(_) => (CancelReason::ProtocolError, None, None),
+            _ => (CancelReason::ProtocolError, None, None),
+        };
+        send_cancel(writer, stream_id, reason, &e.to_string(), shortfall, orphans).await;
         return;
     }
 
@@ -1091,7 +2071,10 @@ async fn handle_data_slice(
         st.bytes_since_space_check = st.bytes_since_space_check.saturating_add(data.len() as u64);
         if st.bytes_since_space_check >= UNKNOWN_SIZE_RECHECK_INTERVAL_BYTES {
             st.bytes_since_space_check = 0;
-            let other_reserved = ledger.reserved_for(&st.volume_key);
+            // Exclude this stream's own remaining reservation so free space isn't double-counted.
+            let other_reserved = ledger
+                .reserved_for(&st.volume_key)
+                .saturating_sub(st.sink.own_reserved_bytes());
             if let Err(rej) = storage.check_unknown_stream_headroom(other_reserved) {
                 let st = incoming_streams.remove(&stream_id).unwrap();
                 // Abort and delete the active stream's temp file FIRST so orphan count
@@ -1124,6 +2107,39 @@ async fn handle_chunk_done(
     let Some(st) = incoming_streams.get_mut(&stream_id) else {
         return;
     };
+    if (chunk_len as usize) > CHUNK_SIZE {
+        let st = incoming_streams.remove(&stream_id).unwrap();
+        let _ = st.sink.abort(false).await;
+        send_cancel(
+            writer,
+            stream_id,
+            CancelReason::ProtocolError,
+            "chunk_len exceeds CHUNK_SIZE",
+            None,
+            None,
+        )
+        .await;
+        return;
+    }
+    if let Some(expected) = st.expected_total_size {
+        let end = (chunk_idx as u64)
+            .checked_mul(CHUNK_SIZE as u64)
+            .and_then(|o| o.checked_add(chunk_len as u64));
+        if end.is_none_or(|e| e > expected) {
+            let st = incoming_streams.remove(&stream_id).unwrap();
+            let _ = st.sink.abort(false).await;
+            send_cancel(
+                writer,
+                stream_id,
+                CancelReason::ProtocolError,
+                "chunk_done exceeds declared file size",
+                None,
+                None,
+            )
+            .await;
+            return;
+        }
+    }
     match st.sink.commit_chunk(chunk_idx, chunk_len, &expected_digest).await {
         Ok(()) => {
             let ack = ChunkAckMsg {
@@ -1155,19 +2171,27 @@ async fn handle_chunk_done(
         Err(e) => {
             let st = incoming_streams.remove(&stream_id).unwrap();
             let _ = st.sink.abort(false).await;
-            send_cancel(
-                writer,
-                stream_id,
-                CancelReason::DiskFull,
-                &e.to_string(),
-                None,
-                None,
-            )
-            .await;
+            let (reason, shortfall, orphans) = match &e {
+                StorageError::DiskFull {
+                    shortfall_bytes,
+                    reclaimable_orphan_bytes,
+                    ..
+                } => (
+                    CancelReason::DiskFull,
+                    Some(*shortfall_bytes),
+                    Some(*reclaimable_orphan_bytes),
+                ),
+                StorageError::Io(io_err) if is_disk_full_io_error(io_err) => {
+                    (CancelReason::DiskFull, Some(0), None)
+                }
+                _ => (CancelReason::ProtocolError, None, None),
+            };
+            send_cancel(writer, stream_id, reason, &e.to_string(), shortfall, orphans).await;
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_stream_eof(
     stream_id: u32,
     payload: &[u8],
@@ -1175,6 +2199,7 @@ async fn handle_stream_eof(
     writer: &SessionWriter,
     db: &StateDb,
     events: &broadcast::Sender<NodeEvent>,
+    finalize_sem: &Arc<Semaphore>,
     incoming_streams: &mut HashMap<u32, IncomingStream>,
 ) {
     let Ok((final_total_size, expected_digest)) = decode_stream_eof(payload) else {
@@ -1183,76 +2208,101 @@ async fn handle_stream_eof(
     let Some(st) = incoming_streams.remove(&stream_id) else {
         return;
     };
-    let batch_id = st.batch_id;
-    let file_id = st.file_id;
-    let rel_path = st.rel_path;
-    let destination = st.destination;
-    let source = st.source;
+    let writer = writer.clone();
+    let db = db.clone();
+    let events = events.clone();
+    let peer_device_id = peer_device_id.to_string();
+    let sem = finalize_sem.clone();
 
-    let done = match st.sink.finalize(final_total_size, &expected_digest).await {
-        Ok(fin) => {
-            let _ = db.record_dedup(
-                destination,
-                &to_hex(&fin.file_digest),
-                &fin.final_path.to_string_lossy(),
-                fin.bytes_received,
-            );
-            let _ = db.record_history(&crate::storage::db::TransferHistoryRecord {
-                id: uuid::Uuid::new_v4().to_string(),
-                batch_id: batch_id.clone(),
-                peer_device_id: peer_device_id.to_string(),
-                direction: "recv".to_string(),
-                rel_path,
-                final_path: Some(fin.final_path.to_string_lossy().to_string()),
-                size_bytes: fin.bytes_received,
-                blake3_hex: Some(to_hex(&fin.file_digest)),
-                source,
-                destination,
-                status: "completed".to_string(),
-                error: None,
-                created_at_unix: crate::storage::db::now_unix(),
-            });
-            let _ = events.send(NodeEvent::FileReceived {
-                peer_device_id: peer_device_id.to_string(),
-                batch_id,
-                file_id,
-                final_path: fin.final_path,
-                final_name: fin.final_name.clone(),
-                bytes_received: fin.bytes_received,
-                destination,
-                source,
-            });
-            FileDoneMsg {
-                ok: true,
-                error: None,
-                final_name: Some(fin.final_name),
-                bytes_received: fin.bytes_received,
-            }
-        }
-        Err(e) => {
-            let err = match e {
-                StorageError::FileHashMismatch => FileTransferError::HashMismatch,
-                StorageError::SizeMismatch { .. } => FileTransferError::SizeMismatch,
-                StorageError::SymlinkDetected(m) | StorageError::PathRejected(m) => {
-                    FileTransferError::PathRejected { message: m }
+    // Run final whole-file BLAKE3 verification, rename, and SQLite writes off the session
+    // reader loop with bounded concurrency so large files never starve keepalives or Tokio workers.
+    tokio::spawn(async move {
+        let Ok(_permit) = sem.acquire_owned().await else {
+            let _ = st.sink.abort(true).await;
+            return;
+        };
+        let batch_id = st.batch_id;
+        let file_id = st.file_id;
+        let rel_path = st.rel_path;
+        let destination = st.destination;
+        let source = st.source;
+
+        let done = match st.sink.finalize(final_total_size, &expected_digest).await {
+            Ok(fin) => {
+                let digest_hex = to_hex(&fin.file_digest);
+                let final_path_str = fin.final_path.to_string_lossy().to_string();
+                let bytes_received = fin.bytes_received;
+                let db_clone = db.clone();
+                let batch_for_db = batch_id.clone();
+                let peer_for_db = peer_device_id.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = db_clone.record_dedup(
+                        destination,
+                        &digest_hex,
+                        &final_path_str,
+                        bytes_received,
+                    );
+                    let _ = db_clone.record_history(&crate::storage::db::TransferHistoryRecord {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        batch_id: batch_for_db,
+                        peer_device_id: peer_for_db,
+                        direction: "recv".to_string(),
+                        rel_path,
+                        final_path: Some(final_path_str),
+                        size_bytes: bytes_received,
+                        blake3_hex: Some(digest_hex),
+                        source,
+                        destination,
+                        status: "completed".to_string(),
+                        error: None,
+                        created_at_unix: crate::storage::db::now_unix(),
+                    });
+                })
+                .await;
+                let _ = events.send(NodeEvent::FileReceived {
+                    peer_device_id,
+                    batch_id,
+                    file_id,
+                    final_path: fin.final_path,
+                    final_name: fin.final_name.clone(),
+                    bytes_received: fin.bytes_received,
+                    destination,
+                    source,
+                });
+                FileDoneMsg {
+                    ok: true,
+                    error: None,
+                    final_name: Some(fin.final_name),
+                    bytes_received: fin.bytes_received,
                 }
-                other => FileTransferError::StorageIo {
-                    message: other.to_string(),
-                },
-            };
-            FileDoneMsg {
-                ok: false,
-                error: Some(err),
-                final_name: None,
-                bytes_received: 0,
             }
+            Err(e) => {
+                let err = match e {
+                    StorageError::FileHashMismatch => FileTransferError::HashMismatch,
+                    StorageError::SizeMismatch { .. } => FileTransferError::SizeMismatch,
+                    StorageError::SymlinkDetected(m) | StorageError::PathRejected(m) => {
+                        FileTransferError::PathRejected {
+                            message: truncate_control_detail(&m),
+                        }
+                    }
+                    other => FileTransferError::StorageIo {
+                        message: truncate_control_detail(&other.to_string()),
+                    },
+                };
+                FileDoneMsg {
+                    ok: false,
+                    error: Some(err),
+                    final_name: None,
+                    bytes_received: 0,
+                }
+            }
+        };
+        if let Ok(p) = encode_cbor(&done) {
+            let _ = writer
+                .send_ctrl(Frame::new(FrameType::FileDone, stream_id, p))
+                .await;
         }
-    };
-    if let Ok(p) = encode_cbor(&done) {
-        let _ = writer
-            .send_ctrl(Frame::new(FrameType::FileDone, stream_id, p))
-            .await;
-    }
+    });
 }
 
 async fn send_cancel(
@@ -1265,7 +2315,7 @@ async fn send_cancel(
 ) {
     let msg = StreamCancelMsg {
         reason,
-        detail: Some(detail.to_string()),
+        detail: Some(truncate_control_detail(detail)),
         shortfall_bytes,
         reclaimable_orphan_bytes,
     };
@@ -1273,5 +2323,24 @@ async fn send_cancel(
         let _ = writer
             .send_ctrl(Frame::new(FrameType::StreamCancel, stream_id, p))
             .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_control_detail_bounds_oversized_messages() {
+        let huge = "界".repeat(25_000); // 75 KB UTF-8
+        let truncated = truncate_control_detail(&huge);
+        assert!(truncated.chars().count() <= MAX_CONTROL_DETAIL_CHARS + 3);
+        let msg = StreamCancelMsg {
+            reason: CancelReason::ProtocolError,
+            detail: Some(truncated),
+            shortfall_bytes: None,
+            reclaimable_orphan_bytes: None,
+        };
+        assert!(encode_cbor(&msg).unwrap().len() < MAX_FRAME_PAYLOAD_LEN);
     }
 }

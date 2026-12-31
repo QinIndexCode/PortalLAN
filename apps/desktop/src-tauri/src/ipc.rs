@@ -3,9 +3,14 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader as TokioBufReader};
+use std::sync::Arc;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader as TokioBufReader};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Semaphore};
+
+const MAX_IPC_LINE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_IPC_CONNS: usize = 64;
+const IPC_PRE_AUTH_TIMEOUT: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct IpcConfigFile {
@@ -123,22 +128,41 @@ pub async fn start_ipc_server(
     std::fs::rename(&tmp_path, &cfg_path).map_err(|e| e.to_string())?;
 
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+    let conn_sem = Arc::new(Semaphore::new(MAX_IPC_CONNS));
     tokio::spawn(async move {
         loop {
             tokio::select! {
                 _ = &mut shutdown_rx => break,
                 accepted = listener.accept() => {
                     let Ok((stream, _)) = accepted else { continue };
+                    let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
+                        drop(stream);
+                        continue;
+                    };
                     let expected = token.clone();
                     let cmd_tx = tx.clone();
                     tokio::spawn(async move {
+                        let _permit = permit;
                         let (rh, mut wh) = stream.into_split();
-                        let mut reader = TokioBufReader::new(rh);
+                        let mut limited = rh.take((MAX_IPC_LINE_BYTES + 1) as u64);
+                        let mut reader = TokioBufReader::new(&mut limited);
                         let mut line = String::new();
-                        if reader.read_line(&mut line).await.is_err() {
-                            return;
+                        let read_res =
+                            tokio::time::timeout(IPC_PRE_AUTH_TIMEOUT, reader.read_line(&mut line))
+                                .await;
+                        match read_res {
+                            Ok(Ok(n)) if n > 0 && line.len() <= MAX_IPC_LINE_BYTES => {}
+                            Err(_) => {
+                                // Drop idle unauthenticated connection promptly without writing.
+                                return;
+                            }
+                            _ => {
+                                let _ = wh.write_all(b"ERR\n").await;
+                                return;
+                            }
                         }
                         let Ok(msg) = serde_json::from_str::<IpcWireMessage>(line.trim()) else {
+                            let _ = wh.write_all(b"ERR\n").await;
                             return;
                         };
                         if !constant_time_eq(msg.token.as_bytes(), expected.as_bytes()) {
@@ -146,8 +170,14 @@ pub async fn start_ipc_server(
                             return;
                         }
                         let ok = match msg.action.as_str() {
-                            "send_paths" if !msg.paths.is_empty() => {
-                                cmd_tx.send(IpcCommand::SendPaths(msg.paths)).is_ok()
+                            "send_paths" => {
+                                let clean: Vec<String> = msg
+                                    .paths
+                                    .into_iter()
+                                    .filter(|p| !p.trim().is_empty())
+                                    .collect();
+                                !clean.is_empty()
+                                    && cmd_tx.send(IpcCommand::SendPaths(clean)).is_ok()
                             }
                             "show_main" => cmd_tx.send(IpcCommand::ShowMain).is_ok(),
                             _ => false,

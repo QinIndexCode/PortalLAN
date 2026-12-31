@@ -2,20 +2,22 @@ use crate::error::CoreError;
 use crate::net::dialer::dial_direct;
 use crate::net::discovery::{should_initiate_ik, StealthDiscovery};
 use crate::net::nic::prioritized_candidate_ips;
-use crate::net::socket::bind_tcp_listener;
+use crate::net::socket::{bind_tcp_listener, enable_tcp_keepalive};
 use crate::qr::QrPayload;
 use crate::storage::db::{
     now_unix, PairedDeviceRecord, PendingTransferRecord, ReceivePolicy, StateDb,
 };
 use crate::storage::{ReceiveStorage, VolumeSpaceLedger};
 use crate::transfer::record_io::{
-    read_handshake_mode, read_handshake_msg, write_handshake_mode, write_handshake_msg,
+    read_handshake_mode, read_handshake_msg, read_single_frame, write_handshake_mode,
+    write_handshake_msg, write_single_frame,
 };
 use crate::transfer::session::{ActiveSession, NodeEvent, SliceHook};
 use portallan_crypto::identity::{derive_device_id, to_hex, DeviceIdentity};
 use portallan_crypto::keystore::{KeystoreVault, SecretVaultData};
 use portallan_crypto::noise::NoiseHandshake;
 use portallan_crypto::sas::{derive_discovery_key, derive_sas};
+use portallan_proto::frame::{Frame, FrameType};
 use portallan_proto::message::{
     decode_cbor, encode_cbor, DeviceKind, PairMode, PairResultMsg, PairStatus, PairSubmitMsg,
     ReceiveDestination, TextAckMsg, TransferSource,
@@ -27,11 +29,19 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
-use tokio::sync::{broadcast, Mutex};
+use tokio::sync::{broadcast, Mutex, Semaphore};
 
 pub use crate::storage::db::PairedDeviceRecord as PairedDevice;
 pub use crate::transfer::session::NodeEvent as EngineEvent;
 pub use crate::transfer::{BatchSendResult, FileSendOutcome, SendItem, SendSource};
+
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const SAS_SUBMIT_READ_TIMEOUT: Duration = Duration::from_secs(45);
+const SAS_RESULT_READ_TIMEOUT: Duration = Duration::from_secs(40);
+const AUTO_RECONNECT_POLL: Duration = Duration::from_secs(10);
+const AUTO_RECONNECT_BACKOFF_MAX: Duration = Duration::from_secs(30);
+const MAX_CONCURRENT_SAS_VERIFIERS: usize = 4;
+const MAX_CONCURRENT_SAS_PER_IP: usize = 1;
 
 #[derive(Clone)]
 pub struct NodeConfig {
@@ -89,6 +99,8 @@ struct PairingGate {
     auto_confirm_sas: bool,
     /// Optional interactive async SAS verification prompt supplied by desktop/Android UI.
     sas_verifier: Option<SasVerifier>,
+    /// Tracks active inbound SAS prompts per source IP so one LAN host cannot exhaust all slots.
+    active_sas_ips: HashMap<IpAddr, usize>,
 }
 
 impl PairingGate {
@@ -134,6 +146,7 @@ pub struct PortalNode {
     storage: Arc<std::sync::RwLock<Arc<dyn ReceiveStorage>>>,
     ledger: VolumeSpaceLedger,
     pairing_gate: Arc<Mutex<PairingGate>>,
+    sas_sem: Arc<Semaphore>,
     sessions: Arc<Mutex<HashMap<String, Arc<ActiveSession>>>>,
     events: broadcast::Sender<NodeEvent>,
     discovery: Arc<Mutex<Option<Arc<StealthDiscovery>>>>,
@@ -173,7 +186,9 @@ impl PortalNode {
                 qr_token: None,
                 auto_confirm_sas: false,
                 sas_verifier: None,
+                active_sas_ips: HashMap::new(),
             })),
+            sas_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_SAS_VERIFIERS)),
             sessions: Arc::new(Mutex::new(HashMap::new())),
             events,
             discovery: Arc::new(Mutex::new(None)),
@@ -248,37 +263,140 @@ impl PortalNode {
 
         // Optional stealth UDP discovery.
         if self.config.enable_udp_discovery {
-            if let Ok(disc) = StealthDiscovery::bind(self.config.udp_port, port, true) {
-                let disc = Arc::new(disc);
-                let vd = self.vault_data.lock().await;
-                for (id, key) in &vd.discovery_keys {
-                    disc.set_paired_key(id.clone(), *key);
-                }
-                drop(vd);
-                *self.discovery.lock().await = Some(disc.clone());
+            match StealthDiscovery::bind(self.config.udp_port, port, true) {
+                Ok(disc) => {
+                    let disc = Arc::new(disc);
+                    let vd = self.vault_data.lock().await;
+                    for (id, key) in &vd.discovery_keys {
+                        disc.set_paired_key(id.clone(), *key);
+                    }
+                    drop(vd);
+                    *self.discovery.lock().await = Some(disc.clone());
 
-                let mut sd_rx = self.shutdown_tx.subscribe();
-                let db = self.db.clone();
-                let local_id = *self.identity.device_id();
-                tokio::spawn(async move {
-                    loop {
-                        tokio::select! {
-                            _ = sd_rx.recv() => break,
-                            res = disc.recv_one() => {
-                                if let Ok(Some((peer_id_hex, addr))) = res {
-                                    let _ = db.update_last_addr(&peer_id_hex, &addr.to_string(), now_unix());
-                                    if let Some(peer_bytes) = portallan_crypto::identity::from_hex(&peer_id_hex) {
-                                        if peer_bytes.len() == 16 {
-                                            let mut pid = [0u8; 16];
-                                            pid.copy_from_slice(&peer_bytes);
-                                            let _ = should_initiate_ik(&local_id, &pid);
+                    let mut sd_rx = self.shutdown_tx.subscribe();
+                    let db = self.db.clone();
+                    let local_id = *self.identity.device_id();
+                    let id_d = self.identity.clone();
+                    let st_d = self.storage.clone();
+                    let lg_d = self.ledger.clone();
+                    let ss_d = self.sessions.clone();
+                    let ev_d = self.events.clone();
+                    tokio::spawn(async move {
+                        loop {
+                            tokio::select! {
+                                _ = sd_rx.recv() => break,
+                                res = disc.recv_one() => {
+                                    match res {
+                                        Ok(Some((peer_id_hex, addr))) => {
+                                            let _ = db.update_last_addr(&peer_id_hex, &addr.to_string(), now_unix());
+                                            let already_online = ss_d
+                                                .lock()
+                                                .await
+                                                .get(&peer_id_hex)
+                                                .is_some_and(|s| !s.is_closed());
+                                            if !already_online {
+                                                let should_dial = portallan_crypto::identity::from_hex(&peer_id_hex)
+                                                    .filter(|b| b.len() == 16)
+                                                    .map(|b| {
+                                                        let mut pid = [0u8; 16];
+                                                        pid.copy_from_slice(&b);
+                                                        should_initiate_ik(&local_id, &pid)
+                                                    })
+                                                    .unwrap_or(true);
+                                                if should_dial {
+                                                    let id2 = id_d.clone();
+                                                    let db2 = db.clone();
+                                                    let st2 = st_d.clone();
+                                                    let lg2 = lg_d.clone();
+                                                    let ss2 = ss_d.clone();
+                                                    let ev2 = ev_d.clone();
+                                                    tokio::spawn(async move {
+                                                        let _ = connect_paired_with(
+                                                            &id2, &db2, &st2, &lg2, &ss2, &ev2, &peer_id_hex, Some(addr),
+                                                        ).await;
+                                                    });
+                                                }
+                                            }
+                                        }
+                                        Ok(None) => {}
+                                        Err(e) => {
+                                            tracing::debug!("discovery recv error: {e}");
                                         }
                                     }
                                 }
                             }
                         }
-                    }
-                });
+                    });
+
+                    // Periodic keep-warm reconnect loop for offline paired peers with a known `last_addr`.
+                    let mut sd_rc = self.shutdown_tx.subscribe();
+                    let id_rc = self.identity.clone();
+                    let db_rc = self.db.clone();
+                    let st_rc = self.storage.clone();
+                    let lg_rc = self.ledger.clone();
+                    let ss_rc = self.sessions.clone();
+                    let ev_rc = self.events.clone();
+                    tokio::spawn(async move {
+                        let mut fail_counts: HashMap<String, u32> = HashMap::new();
+                        let mut next_try: HashMap<String, Instant> = HashMap::new();
+                        // Short initial grace period so listeners finish binding before first dial.
+                        tokio::select! {
+                            _ = sd_rc.recv() => return,
+                            _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                        }
+                        loop {
+                            let peers = db_rc.list_paired_devices().unwrap_or_default();
+                            let now = Instant::now();
+                            for peer in peers {
+                                if peer.revoked {
+                                    continue;
+                                }
+                                let online = ss_rc
+                                    .lock()
+                                    .await
+                                    .get(&peer.device_id)
+                                    .is_some_and(|s| !s.is_closed());
+                                if online {
+                                    fail_counts.remove(&peer.device_id);
+                                    next_try.remove(&peer.device_id);
+                                    continue;
+                                }
+                                if peer.last_addr.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                                    continue;
+                                }
+                                if next_try.get(&peer.device_id).is_some_and(|t| now < *t) {
+                                    continue;
+                                }
+                                match connect_paired_with(
+                                    &id_rc, &db_rc, &st_rc, &lg_rc, &ss_rc, &ev_rc, &peer.device_id, None,
+                                ).await {
+                                    Ok(()) => {
+                                        fail_counts.remove(&peer.device_id);
+                                        next_try.remove(&peer.device_id);
+                                    }
+                                    Err(e) => {
+                                        tracing::debug!(peer = %peer.device_id, "auto-reconnect failed: {e}");
+                                        let c = fail_counts.entry(peer.device_id.clone()).or_insert(0);
+                                        *c = c.saturating_add(1);
+                                        let delay = if *c >= 3 {
+                                            AUTO_RECONNECT_BACKOFF_MAX
+                                        } else {
+                                            AUTO_RECONNECT_POLL
+                                        };
+                                        next_try.insert(peer.device_id, Instant::now() + delay);
+                                    }
+                                }
+                            }
+                            tokio::select! {
+                                _ = sd_rc.recv() => break,
+                                _ = tokio::time::sleep(AUTO_RECONNECT_POLL) => {}
+                            }
+                        }
+                    });
+                }
+                Err(e) => {
+                    tracing::warn!("stealth UDP discovery failed to bind: {e}");
+                }
             }
         }
 
@@ -291,6 +409,7 @@ impl PortalNode {
         let storage = self.storage.clone();
         let ledger = self.ledger.clone();
         let gate = self.pairing_gate.clone();
+        let sas_sem = self.sas_sem.clone();
         let sessions = self.sessions.clone();
         let events = self.events.clone();
         let discovery = self.discovery.clone();
@@ -301,7 +420,15 @@ impl PortalNode {
                 tokio::select! {
                     _ = sd_rx.recv() => break,
                     accepted = listener.accept() => {
-                        let Ok((stream, remote_addr)) = accepted else { break };
+                        let (stream, remote_addr) = match accepted {
+                            Ok(pair) => pair,
+                            Err(e) => {
+                                tracing::warn!("TCP accept error (retrying): {e}");
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                                continue;
+                            }
+                        };
+                        enable_tcp_keepalive(&stream);
                         let id = identity.clone();
                         let v = vault.clone();
                         let vd = vault_data.clone();
@@ -309,14 +436,17 @@ impl PortalNode {
                         let st = storage.clone();
                         let lg = ledger.clone();
                         let gt = gate.clone();
+                        let ssem = sas_sem.clone();
                         let ss = sessions.clone();
                         let ev = events.clone();
                         let dc = discovery.clone();
                         let cfg = config.clone();
                         tokio::spawn(async move {
-                            let _ = handle_incoming_tcp(
-                                stream, remote_addr, port, cfg, id, v, vd, db2, st, lg, gt, ss, ev, dc
-                            ).await;
+                            if let Err(e) = handle_incoming_tcp(
+                                stream, remote_addr, port, cfg, id, v, vd, db2, st, lg, gt, ssem, ss, ev, dc
+                            ).await {
+                                tracing::debug!("incoming TCP {remote_addr} rejected/failed: {e}");
+                            }
                         });
                     }
                 }
@@ -384,7 +514,11 @@ impl PortalNode {
     /// 3. Persists paired device, derived `discovery_key`, and `last_addr`.
     pub async fn pair_via_qr(&self, qr_uri: &str) -> Result<PairedDeviceRecord, CoreError> {
         let qr = QrPayload::decode_uri(qr_uri).map_err(CoreError::Qr)?;
-        let addrs = qr.candidate_socket_addrs();
+        let addrs: Vec<SocketAddr> = qr
+            .candidate_socket_addrs()
+            .into_iter()
+            .take(crate::qr::MAX_QR_CANDIDATE_IPS)
+            .collect();
         if addrs.is_empty() {
             return Err(CoreError::AllCandidatesFailed);
         }
@@ -492,7 +626,10 @@ impl PortalNode {
             self.db.clone(),
             self.events.clone(),
         );
-        self.sessions.lock().await.insert(peer_id_hex, session);
+        install_session(&self.sessions, &self.db, &peer_id_hex, session.clone(), false).await;
+        session
+            .send_hello(&self.config.device_name, self.config.device_kind, listen_port)
+            .await;
         Ok(rec)
     }
 
@@ -520,19 +657,22 @@ impl PortalNode {
         Fut: std::future::Future<Output = bool>,
     {
         let mut stream = dial_direct(addr, Duration::from_secs(3), None, None).await?;
-        write_handshake_mode(&mut stream, HandshakeMode::NoiseXX).await?;
-
-        let mut hs = NoiseHandshake::new_xx_initiator(&self.identity)?;
-        let m1 = hs.write_message(&[])?;
-        write_handshake_msg(&mut stream, &m1).await?;
-        let m2 = tokio::time::timeout(Duration::from_secs(3), read_handshake_msg(&mut stream))
-            .await
-            .map_err(|_| CoreError::Timeout)??;
-        hs.read_message(&m2)?;
-        let m3 = hs.write_message(&[])?;
-        write_handshake_msg(&mut stream, &m3).await?;
-
-        let (mut transport, remote_pk, handshake_hash) = hs.into_transport()?;
+        let (mut transport, remote_pk, handshake_hash) = tokio::time::timeout(
+            HANDSHAKE_TIMEOUT,
+            async {
+                write_handshake_mode(&mut stream, HandshakeMode::NoiseXX).await?;
+                let mut hs = NoiseHandshake::new_xx_initiator(&self.identity)?;
+                let m1 = hs.write_message(&[])?;
+                write_handshake_msg(&mut stream, &m1).await?;
+                let m2 = read_handshake_msg(&mut stream).await?;
+                hs.read_message(&m2)?;
+                let m3 = hs.write_message(&[])?;
+                write_handshake_msg(&mut stream, &m3).await?;
+                hs.into_transport().map_err(CoreError::Crypto)
+            },
+        )
+        .await
+        .map_err(|_| CoreError::Timeout)??;
         let sas = derive_sas(&handshake_hash);
         let confirmed = sas_confirm(sas.clone(), addr.to_string()).await;
 
@@ -546,13 +686,15 @@ impl PortalNode {
             listen_port,
         };
         let ct = transport.encrypt(&encode_cbor(&submit)?)?;
-        write_handshake_msg(&mut stream, &ct).await?;
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, write_handshake_msg(&mut stream, &ct))
+            .await
+            .map_err(|_| CoreError::Timeout)??;
 
         if !confirmed {
             return Err(CoreError::PairingRejected("user rejected SAS".into()));
         }
 
-        let res_ct = tokio::time::timeout(Duration::from_secs(35), read_handshake_msg(&mut stream))
+        let res_ct = tokio::time::timeout(SAS_RESULT_READ_TIMEOUT, read_handshake_msg(&mut stream))
             .await
             .map_err(|_| CoreError::Timeout)??;
         let res_plain = transport.decrypt(&res_ct)?;
@@ -588,7 +730,10 @@ impl PortalNode {
             self.db.clone(),
             self.events.clone(),
         );
-        self.sessions.lock().await.insert(peer_id_hex, session);
+        install_session(&self.sessions, &self.db, &peer_id_hex, session.clone(), false).await;
+        session
+            .send_hello(&self.config.device_name, self.config.device_kind, listen_port)
+            .await;
         Ok((rec, sas))
     }
 
@@ -597,16 +742,15 @@ impl PortalNode {
         rec: &PairedDeviceRecord,
         discovery_key: [u8; 32],
     ) -> Result<(), CoreError> {
-        self.db.upsert_paired_device(rec)?;
-        {
-            let mut vd = self.vault_data.lock().await;
-            vd.discovery_keys.insert(rec.device_id.clone(), discovery_key);
-            self.vault.save(&vd)?;
-        }
-        if let Some(disc) = self.discovery.lock().await.as_ref() {
-            disc.set_paired_key(rec.device_id.clone(), discovery_key);
-        }
-        Ok(())
+        commit_paired_device(
+            &self.vault,
+            &self.vault_data,
+            &self.db,
+            &self.discovery,
+            rec,
+            discovery_key,
+        )
+        .await
     }
 
     /// Reconnects to a paired device via `Noise_IK` (`0x02`).
@@ -616,55 +760,17 @@ impl PortalNode {
         peer_device_id: &str,
         override_addr: Option<SocketAddr>,
     ) -> Result<(), CoreError> {
-        if let Some(sess) = self.sessions.lock().await.get(peer_device_id) {
-            if !sess.is_closed() {
-                return Ok(());
-            }
-        }
-        let rec = self
-            .db
-            .get_paired_device(peer_device_id)?
-            .ok_or(CoreError::UntrustedPeer)?;
-        if rec.revoked {
-            return Err(CoreError::UntrustedPeer);
-        }
-
-        let target_addr = override_addr
-            .or_else(|| rec.last_addr.as_deref().and_then(|s| s.parse().ok()))
-            .ok_or_else(|| CoreError::PeerOffline(peer_device_id.to_string()))?;
-
-        let mut stream = dial_direct(target_addr, Duration::from_secs(3), None, None).await?;
-        write_handshake_mode(&mut stream, HandshakeMode::NoiseIK).await?;
-
-        let mut hs = NoiseHandshake::new_ik_initiator(&self.identity, &rec.static_pk)?;
-        let m1 = hs.write_message(&[])?;
-        write_handshake_msg(&mut stream, &m1).await?;
-        let m2 = read_handshake_msg(&mut stream).await?;
-        hs.read_message(&m2)?;
-
-        let (transport, remote_pk, _) = hs.into_transport()?;
-        if remote_pk != rec.static_pk {
-            return Err(CoreError::RemoteKeyMismatch);
-        }
-
-        let _ = self
-            .db
-            .update_last_addr(peer_device_id, &target_addr.to_string(), now_unix());
-
-        let session = ActiveSession::spawn(
-            peer_device_id.to_string(),
-            stream,
-            transport,
-            self.storage.clone(),
-            self.ledger.clone(),
-            self.db.clone(),
-            self.events.clone(),
-        );
-        self.sessions
-            .lock()
-            .await
-            .insert(peer_device_id.to_string(), session);
-        Ok(())
+        connect_paired_with(
+            &self.identity,
+            &self.db,
+            &self.storage,
+            &self.ledger,
+            &self.sessions,
+            &self.events,
+            peer_device_id,
+            override_addr,
+        )
+        .await
     }
 
     pub async fn disconnect_peer(&self, peer_device_id: &str) {
@@ -716,6 +822,13 @@ impl PortalNode {
 
     pub async fn is_peer_online(&self, peer_device_id: &str) -> bool {
         self.get_active_session(peer_device_id).await.is_some()
+    }
+
+    /// Returns `(app_version, proto_version)` reported by a currently connected peer via `Hello`.
+    pub async fn peer_version(&self, peer_device_id: &str) -> Option<(Option<String>, Option<u8>)> {
+        self.get_active_session(peer_device_id)
+            .await
+            .map(|s| s.peer_version())
     }
 
     pub async fn list_online_device_ids(&self) -> Vec<String> {
@@ -803,44 +916,293 @@ impl PortalNode {
     pub async fn flush_pending_for_peer(&self, peer_device_id: &str) -> Result<usize, CoreError> {
         let items = self
             .db
-            .take_active_pending_for_peer(peer_device_id, now_unix())?;
+            .peek_active_pending_for_peer(peer_device_id, now_unix())?;
         if items.is_empty() {
             return Ok(0);
         }
-        let mut send_items = Vec::new();
-        for (idx, p) in items.iter().enumerate() {
-            if let Ok(si) = SendItem::from_path(
-                (idx + 1) as u32,
-                std::path::PathBuf::from(&p.local_path),
-                p.rel_path.clone(),
-            ) {
-                send_items.push(si);
-            }
+        // Group queued items by (destination, source) so mixed User/Mcp or AgentInbox items never cross boundaries.
+        let mut groups: std::collections::BTreeMap<(u8, u8), Vec<PendingTransferRecord>> =
+            std::collections::BTreeMap::new();
+        for rec in items {
+            let dk = match rec.destination {
+                ReceiveDestination::Default => 0,
+                ReceiveDestination::AgentInbox => 1,
+            };
+            let sk = match rec.source {
+                TransferSource::User => 0,
+                TransferSource::Mcp => 1,
+            };
+            groups.entry((dk, sk)).or_default().push(rec);
         }
-        let count = send_items.len();
-        if count > 0 {
-            let _ = self
+
+        let mut completed_ids = Vec::new();
+        let mut missing_ids = Vec::new();
+        let mut first_err: Option<CoreError> = None;
+
+        for (_key, group) in groups {
+            let destination = group[0].destination;
+            let source = group[0].source;
+            let group_meta: Vec<(u32, String, std::path::PathBuf, String)> = group
+                .iter()
+                .enumerate()
+                .map(|(idx, p)| {
+                    (
+                        (idx + 1) as u32,
+                        p.id.clone(),
+                        std::path::PathBuf::from(&p.local_path),
+                        p.rel_path.clone(),
+                    )
+                })
+                .collect();
+
+            let (send_items, file_id_to_row, group_missing) =
+                tokio::task::spawn_blocking(move || {
+                    let mut items = Vec::new();
+                    let mut id_map = HashMap::new();
+                    let mut missing = Vec::new();
+                    for (fid, row_id, path, rel) in group_meta {
+                        match SendItem::from_path(fid, path.clone(), rel) {
+                            Ok(si) => {
+                                id_map.insert(fid, row_id);
+                                items.push(si);
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                                tracing::warn!(
+                                    "pruning missing offline-queued file {} (row {row_id})",
+                                    path.display()
+                                );
+                                missing.push(row_id);
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    "offline-queued file {} temporarily unreadable ({e}); retaining for retry",
+                                    path.display()
+                                );
+                            }
+                        }
+                    }
+                    (items, id_map, missing)
+                })
+                .await
+                .map_err(|e| CoreError::Io(std::io::Error::other(e)))?;
+
+            missing_ids.extend(group_missing);
+            if send_items.is_empty() {
+                continue;
+            }
+            match self
                 .send_batch(
                     peer_device_id,
                     uuid::Uuid::new_v4().to_string(),
                     send_items,
-                    items[0].destination,
-                    items[0].source,
+                    destination,
+                    source,
                     None,
                     None,
                 )
-                .await?;
+                .await
+            {
+                Ok(batch) => {
+                    for outcome in batch.outcomes {
+                        match outcome {
+                            FileSendOutcome::Completed { file_id, .. }
+                            | FileSendOutcome::SkippedDuplicate { file_id, .. } => {
+                                if let Some(row_id) = file_id_to_row.get(&file_id) {
+                                    completed_ids.push(row_id.clone());
+                                }
+                            }
+                            other => {
+                                tracing::warn!(
+                                    "offline flush item did not complete for peer {peer_device_id}: {other:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "offline flush group ({destination:?}, {source:?}) failed for peer {peer_device_id}: {e}"
+                    );
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
         }
-        Ok(count)
+
+        let mut to_delete = completed_ids.clone();
+        to_delete.extend(missing_ids);
+        if !to_delete.is_empty() {
+            if let Err(e) = self.db.delete_pending_ids(&to_delete) {
+                tracing::error!("failed deleting completed/missing pending_queue rows: {e}");
+                return Err(e.into());
+            }
+        }
+        if completed_ids.is_empty() {
+            if let Some(e) = first_err {
+                return Err(e);
+            }
+        }
+        Ok(completed_ids.len())
     }
 
     pub async fn shutdown(&self) {
         let _ = self.shutdown_tx.send(());
-        let list: Vec<Arc<ActiveSession>> = self.sessions.lock().await.drain().map(|(_, s)| s).collect();
+        let list: Vec<Arc<ActiveSession>> =
+            self.sessions.lock().await.drain().map(|(_, s)| s).collect();
         for s in list {
             s.close_gracefully().await;
         }
+        // Brief yield so writer tasks can flush Goodbye and reader tasks can abort(.part) cleanly.
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
+}
+
+/// Atomically installs a new session while guarding against concurrent `revoke_device` TOCTOU
+/// and cleanly superseding any previously active session for the same peer.
+async fn install_session(
+    sessions: &Arc<Mutex<HashMap<String, Arc<ActiveSession>>>>,
+    db: &StateDb,
+    peer_id_hex: &str,
+    new_session: Arc<ActiveSession>,
+    require_unrevoked: bool,
+) -> bool {
+    let old_opt = {
+        let mut map = sessions.lock().await;
+        if require_unrevoked {
+            let still_trusted = db
+                .get_paired_device(peer_id_hex)
+                .ok()
+                .flatten()
+                .is_some_and(|r| !r.revoked);
+            if !still_trusted {
+                drop(map);
+                new_session.mark_superseded_and_close().await;
+                return false;
+            }
+        }
+        map.insert(peer_id_hex.to_string(), new_session)
+    };
+    if let Some(old) = old_opt {
+        old.mark_superseded_and_close().await;
+    }
+    true
+}
+
+/// Serializes pairing vault save + DB upsert + rollback under `vault_data` mutex so
+/// concurrent re-pairs for the same peer cannot restore a stale discovery key.
+async fn commit_paired_device(
+    vault: &Arc<dyn KeystoreVault>,
+    vault_data: &Arc<Mutex<SecretVaultData>>,
+    db: &StateDb,
+    discovery: &Arc<Mutex<Option<Arc<StealthDiscovery>>>>,
+    rec: &PairedDeviceRecord,
+    discovery_key: [u8; 32],
+) -> Result<(), CoreError> {
+    {
+        let mut vd = vault_data.lock().await;
+        let prev = vd
+            .discovery_keys
+            .insert(rec.device_id.clone(), discovery_key);
+        if let Err(e) = vault.save(&vd) {
+            match prev {
+                Some(k) => {
+                    vd.discovery_keys.insert(rec.device_id.clone(), k);
+                }
+                None => {
+                    vd.discovery_keys.remove(&rec.device_id);
+                }
+            }
+            return Err(e.into());
+        }
+        if let Err(e) = db.upsert_paired_device(rec) {
+            match prev {
+                Some(k) => {
+                    vd.discovery_keys.insert(rec.device_id.clone(), k);
+                }
+                None => {
+                    vd.discovery_keys.remove(&rec.device_id);
+                }
+            }
+            let _ = vault.save(&vd);
+            return Err(e.into());
+        }
+    }
+    if let Some(disc) = discovery.lock().await.as_ref() {
+        disc.set_paired_key(rec.device_id.clone(), discovery_key);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn connect_paired_with(
+    identity: &Arc<DeviceIdentity>,
+    db: &StateDb,
+    storage: &Arc<std::sync::RwLock<Arc<dyn ReceiveStorage>>>,
+    ledger: &VolumeSpaceLedger,
+    sessions: &Arc<Mutex<HashMap<String, Arc<ActiveSession>>>>,
+    events: &broadcast::Sender<NodeEvent>,
+    peer_device_id: &str,
+    override_addr: Option<SocketAddr>,
+) -> Result<(), CoreError> {
+    if let Some(sess) = sessions.lock().await.get(peer_device_id) {
+        if !sess.is_closed() {
+            return Ok(());
+        }
+    }
+    let rec = db
+        .get_paired_device(peer_device_id)?
+        .ok_or(CoreError::UntrustedPeer)?;
+    if rec.revoked {
+        return Err(CoreError::UntrustedPeer);
+    }
+
+    let target_addr = override_addr
+        .or_else(|| rec.last_addr.as_deref().and_then(|s| s.parse().ok()))
+        .ok_or_else(|| CoreError::PeerOffline(peer_device_id.to_string()))?;
+
+    let mut stream = dial_direct(target_addr, Duration::from_secs(3), None, None).await?;
+    let (mut transport, remote_pk, _) = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+        write_handshake_mode(&mut stream, HandshakeMode::NoiseIK).await?;
+        let mut hs = NoiseHandshake::new_ik_initiator(identity, &rec.static_pk)?;
+        let m1 = hs.write_message(&[])?;
+        write_handshake_msg(&mut stream, &m1).await?;
+        let m2 = read_handshake_msg(&mut stream).await?;
+        hs.read_message(&m2)?;
+        hs.into_transport().map_err(CoreError::Crypto)
+    })
+    .await
+    .map_err(|_| CoreError::Timeout)??;
+    if remote_pk != rec.static_pk {
+        return Err(CoreError::RemoteKeyMismatch);
+    }
+
+    // Send an authenticated transport frame immediately so the responder proves
+    // initiator freshness before replacing any existing session or updating `last_addr`.
+    let confirm = Frame::new(FrameType::Ping, 0, Vec::new());
+    tokio::time::timeout(
+        HANDSHAKE_TIMEOUT,
+        write_single_frame(&mut stream, &mut transport, &confirm),
+    )
+    .await
+    .map_err(|_| CoreError::Timeout)??;
+
+    let _ = db.update_last_addr(peer_device_id, &target_addr.to_string(), now_unix());
+
+    let session = ActiveSession::spawn(
+        peer_device_id.to_string(),
+        stream,
+        transport,
+        storage.clone(),
+        ledger.clone(),
+        db.clone(),
+        events.clone(),
+    );
+    if !install_session(sessions, db, peer_device_id, session.clone(), true).await {
+        return Err(CoreError::UntrustedPeer);
+    }
+    session.send_hello("", DeviceKind::Other, 0).await;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -856,11 +1218,14 @@ async fn handle_incoming_tcp(
     storage: Arc<std::sync::RwLock<Arc<dyn ReceiveStorage>>>,
     ledger: VolumeSpaceLedger,
     gate: Arc<Mutex<PairingGate>>,
+    sas_sem: Arc<Semaphore>,
     sessions: Arc<Mutex<HashMap<String, Arc<ActiveSession>>>>,
     events: broadcast::Sender<NodeEvent>,
     discovery: Arc<Mutex<Option<Arc<StealthDiscovery>>>>,
 ) -> Result<(), CoreError> {
-    let mode = read_handshake_mode(&mut stream).await?;
+    let mode = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_handshake_mode(&mut stream))
+        .await
+        .map_err(|_| CoreError::Timeout)??;
     match mode {
         HandshakeMode::NoiseXX => {
             // Reject immediately if neither 60s pair window nor valid QR token is active.
@@ -869,18 +1234,23 @@ async fn handle_incoming_tcp(
                 return Err(CoreError::PairingRejected("pairing window closed".into()));
             }
 
-            let mut hs = NoiseHandshake::new_xx_responder(&identity)?;
-            let m1 = read_handshake_msg(&mut stream).await?;
-            hs.read_message(&m1)?;
-            let m2 = hs.write_message(&[])?;
-            write_handshake_msg(&mut stream, &m2).await?;
-            let m3 = read_handshake_msg(&mut stream).await?;
-            hs.read_message(&m3)?;
-
-            let (mut transport, remote_pk, handshake_hash) = hs.into_transport()?;
-            let sub_ct = tokio::time::timeout(Duration::from_secs(5), read_handshake_msg(&mut stream))
+            let (mut transport, remote_pk, handshake_hash) =
+                tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+                    let mut hs = NoiseHandshake::new_xx_responder(&identity)?;
+                    let m1 = read_handshake_msg(&mut stream).await?;
+                    hs.read_message(&m1)?;
+                    let m2 = hs.write_message(&[])?;
+                    write_handshake_msg(&mut stream, &m2).await?;
+                    let m3 = read_handshake_msg(&mut stream).await?;
+                    hs.read_message(&m3)?;
+                    hs.into_transport().map_err(CoreError::Crypto)
+                })
                 .await
                 .map_err(|_| CoreError::Timeout)??;
+            let sub_ct =
+                tokio::time::timeout(SAS_SUBMIT_READ_TIMEOUT, read_handshake_msg(&mut stream))
+                    .await
+                    .map_err(|_| CoreError::Timeout)??;
             let sub_plain = transport.decrypt(&sub_ct)?;
             let submit: PairSubmitMsg = decode_cbor(&sub_plain)?;
 
@@ -905,8 +1275,41 @@ async fn handle_incoming_tcp(
                     } else if auto_ok {
                         true
                     } else if let Some(v) = verifier {
-                        let sas = derive_sas(&handshake_hash);
-                        v(sas, submit.device_name.clone()).await
+                        let ip_ok = {
+                            let mut g = gate.lock().await;
+                            let entry = g.active_sas_ips.entry(remote_addr.ip()).or_insert(0);
+                            if *entry >= MAX_CONCURRENT_SAS_PER_IP {
+                                false
+                            } else {
+                                *entry += 1;
+                                true
+                            }
+                        };
+                        if !ip_ok {
+                            tracing::warn!(ip = %remote_addr.ip(), "concurrent inbound SAS verifier limit reached for IP; rejecting");
+                            false
+                        } else {
+                            let res = if let Ok(_sas_permit) = sas_sem.clone().try_acquire_owned() {
+                                let sas = derive_sas(&handshake_hash);
+                                tokio::time::timeout(
+                                    Duration::from_secs(35),
+                                    v(sas, submit.device_name.clone()),
+                                )
+                                .await
+                                .unwrap_or(false)
+                            } else {
+                                tracing::warn!("too many concurrent inbound SAS verifiers; rejecting");
+                                false
+                            };
+                            let mut g = gate.lock().await;
+                            if let Some(cnt) = g.active_sas_ips.get_mut(&remote_addr.ip()) {
+                                *cnt = cnt.saturating_sub(1);
+                                if *cnt == 0 {
+                                    g.active_sas_ips.remove(&remote_addr.ip());
+                                }
+                            }
+                            res
+                        }
                     } else {
                         false
                     }
@@ -933,7 +1336,9 @@ async fn handle_incoming_tcp(
                 listen_port: Some(local_listen_port),
             };
             let reply_ct = transport.encrypt(&encode_cbor(&reply)?)?;
-            write_handshake_msg(&mut stream, &reply_ct).await?;
+            tokio::time::timeout(HANDSHAKE_TIMEOUT, write_handshake_msg(&mut stream, &reply_ct))
+                .await
+                .map_err(|_| CoreError::Timeout)??;
 
             if !accepted {
                 return Err(CoreError::PairingRejected("denied".into()));
@@ -958,15 +1363,7 @@ async fn handle_incoming_tcp(
                 revoked: false,
                 paired_at_unix: now_unix(),
             };
-            db.upsert_paired_device(&rec)?;
-            {
-                let mut vd = vault_data.lock().await;
-                vd.discovery_keys.insert(peer_id_hex.clone(), *disc_key);
-                vault.save(&vd)?;
-            }
-            if let Some(disc) = discovery.lock().await.as_ref() {
-                disc.set_paired_key(peer_id_hex.clone(), *disc_key);
-            }
+            commit_paired_device(&vault, &vault_data, &db, &discovery, &rec, *disc_key).await?;
 
             let session = ActiveSession::spawn(
                 peer_id_hex.clone(),
@@ -974,43 +1371,69 @@ async fn handle_incoming_tcp(
                 transport,
                 storage,
                 ledger,
-                db,
+                db.clone(),
                 events,
             );
-            sessions.lock().await.insert(peer_id_hex, session);
+            install_session(&sessions, &db, &peer_id_hex, session, false).await;
             Ok(())
         }
         HandshakeMode::NoiseIK => {
             let mut hs = NoiseHandshake::new_ik_responder(&identity)?;
-            let m1 = read_handshake_msg(&mut stream).await?;
+            let m1 = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_handshake_msg(&mut stream))
+                .await
+                .map_err(|_| CoreError::Timeout)??;
             hs.read_message(&m1)?;
             let remote_pk = hs.remote_static_pk().ok_or(CoreError::UntrustedPeer)?;
             let peer_id_hex = to_hex(&derive_device_id(&remote_pk));
 
             // Strictly drop unknown or revoked peers BEFORE sending response message 2!
             let rec = db.get_paired_device(&peer_id_hex)?;
-            let trusted = rec
-                .as_ref()
-                .is_some_and(|r| !r.revoked && r.static_pk == remote_pk);
-            if !trusted {
-                return Err(CoreError::UntrustedPeer);
-            }
+            let trusted_rec = rec
+                .filter(|r| !r.revoked && r.static_pk == remote_pk)
+                .ok_or(CoreError::UntrustedPeer)?;
 
             let m2 = hs.write_message(&[])?;
-            write_handshake_msg(&mut stream, &m2).await?;
-            let (transport, _, _) = hs.into_transport()?;
+            tokio::time::timeout(HANDSHAKE_TIMEOUT, write_handshake_msg(&mut stream, &m2))
+                .await
+                .map_err(|_| CoreError::Timeout)??;
+            let (mut transport, _, _) = hs.into_transport()?;
 
-            let _ = db.update_last_addr(&peer_id_hex, &remote_addr.to_string(), now_unix());
-            let session = ActiveSession::spawn(
+            // Require one authenticated encrypted transport frame before updating `last_addr`
+            // or superseding an existing active session (defeats replayed `Noise_IK` `m1` packets).
+            let first_frame = tokio::time::timeout(
+                HANDSHAKE_TIMEOUT,
+                read_single_frame(&mut stream, &mut transport),
+            )
+            .await
+            .map_err(|_| CoreError::Timeout)??;
+
+            // Never overwrite `last_addr` port with peer's ephemeral outbound TCP source port;
+            // keep the previously known listen port while refreshing IP and last_seen.
+            if let Some(prev_port) = trusted_rec
+                .last_addr
+                .as_deref()
+                .and_then(|s| s.parse::<SocketAddr>().ok())
+                .map(|a| a.port())
+                .filter(|&p| p > 0)
+            {
+                let refreshed = SocketAddr::new(remote_addr.ip(), prev_port).to_string();
+                let _ = db.update_last_addr(&peer_id_hex, &refreshed, now_unix());
+            } else {
+                let _ = db.update_last_seen(&peer_id_hex, now_unix());
+            }
+            let session = ActiveSession::spawn_with_initial_frame(
                 peer_id_hex.clone(),
                 stream,
                 transport,
                 storage,
                 ledger,
-                db,
+                db.clone(),
                 events,
+                Some(first_frame),
             );
-            sessions.lock().await.insert(peer_id_hex, session);
+            if !install_session(&sessions, &db, &peer_id_hex, session, true).await {
+                return Err(CoreError::UntrustedPeer);
+            }
             Ok(())
         }
     }

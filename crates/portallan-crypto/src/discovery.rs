@@ -83,7 +83,10 @@ pub fn open_beacon(
 
     for delta in [0i64, -1, 1] {
         let candidate = if delta < 0 {
-            cur_window.checked_sub(1)?
+            let Some(prev) = cur_window.checked_sub(1) else {
+                continue;
+            };
+            prev
         } else {
             cur_window.saturating_add(delta as u64)
         };
@@ -97,6 +100,9 @@ pub fn open_beacon(
         ) {
             if plain.len() == 16 && plain[3] == PROTO_VERSION {
                 let tcp_port = u16::from_be_bytes([plain[0], plain[1]]);
+                if tcp_port == 0 {
+                    return None;
+                }
                 return Some(BeaconPayload {
                     tcp_port,
                     role_flags: plain[2],

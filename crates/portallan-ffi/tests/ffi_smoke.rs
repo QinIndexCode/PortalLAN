@@ -1,17 +1,38 @@
 use portallan_ffi::{
     AndroidKeystoreBridge, AndroidSpaceBridge, ByteStreamReader, FfiError, FfiSpaceInfo,
-    PortalLanClient,
+    PortalLanClient, SasConfirmCallback,
 };
 use std::sync::{Arc, Mutex};
 
 struct MemKeystore(Arc<Mutex<Option<Vec<u8>>>>);
 impl AndroidKeystoreBridge for MemKeystore {
-    fn load_wrapped_vault(&self) -> Option<Vec<u8>> {
-        self.0.lock().unwrap().clone()
+    fn load_wrapped_vault(&self) -> Result<Option<Vec<u8>>, FfiError> {
+        Ok(self.0.lock().unwrap().clone())
     }
     fn save_wrapped_vault(&self, data: Vec<u8>) -> Result<(), FfiError> {
         *self.0.lock().unwrap() = Some(data);
         Ok(())
+    }
+}
+
+struct FailingKeystore;
+impl AndroidKeystoreBridge for FailingKeystore {
+    fn load_wrapped_vault(&self) -> Result<Option<Vec<u8>>, FfiError> {
+        Err(FfiError::Core {
+            msg: "vault corrupted".into(),
+        })
+    }
+    fn save_wrapped_vault(&self, _data: Vec<u8>) -> Result<(), FfiError> {
+        Ok(())
+    }
+}
+
+struct FixedSas(bool);
+impl SasConfirmCallback for FixedSas {
+    fn confirm_sas(&self, sas_code: String, _peer_label: String) -> bool {
+        assert_eq!(sas_code.len(), 7);
+        assert_eq!(&sas_code[3..4], "-");
+        self.0
     }
 }
 
@@ -114,6 +135,80 @@ fn ffi_client_pairing_stream_and_local_mcp() {
     let mcp = a.start_local_mcp(0, vec![]).unwrap();
     assert!(mcp.url.starts_with("http://127.0.0.1:"));
     a.stop_local_mcp();
+
+    a.stop();
+    b.stop();
+}
+
+#[test]
+fn ffi_keystore_load_error_propagates() {
+    let cfg = tempfile::tempdir().unwrap();
+    let recv = tempfile::tempdir().unwrap();
+    let res = PortalLanClient::new(
+        "Android-Fail".into(),
+        cfg.path().display().to_string(),
+        recv.path().display().to_string(),
+        0,
+        0,
+        false,
+        Box::new(FailingKeystore),
+        Box::new(FakeSpace),
+        None,
+    );
+    let err = match res {
+        Ok(_) => panic!("expected vault load error to propagate"),
+        Err(e) => e,
+    };
+    assert!(err.to_string().contains("vault corrupted"));
+}
+
+#[test]
+fn ffi_interactive_sas_pairing_reject_and_accept() {
+    let cfg_a = tempfile::tempdir().unwrap();
+    let recv_a = tempfile::tempdir().unwrap();
+    let cfg_b = tempfile::tempdir().unwrap();
+    let recv_b = tempfile::tempdir().unwrap();
+
+    let a = PortalLanClient::new(
+        "Android-A".into(),
+        cfg_a.path().display().to_string(),
+        recv_a.path().display().to_string(),
+        0,
+        0,
+        false,
+        Box::new(MemKeystore(Arc::new(Mutex::new(None)))),
+        Box::new(FakeSpace),
+        None,
+    )
+    .unwrap();
+    let b = PortalLanClient::new(
+        "PC-B".into(),
+        cfg_b.path().display().to_string(),
+        recv_b.path().display().to_string(),
+        0,
+        0,
+        false,
+        Box::new(MemKeystore(Arc::new(Mutex::new(None)))),
+        Box::new(FakeSpace),
+        None,
+    )
+    .unwrap();
+
+    a.start().unwrap();
+    b.start().unwrap();
+    b.set_sas_verifier(Some(Box::new(FixedSas(true))));
+    b.open_pair_window(30);
+
+    let target = format!("127.0.0.1:{}", b.local_port());
+    assert!(a
+        .pair_via_manual_sas_interactive(target.clone(), Box::new(FixedSas(false)))
+        .is_err());
+    assert!(a.list_paired_devices().unwrap().is_empty());
+
+    let paired = a
+        .pair_via_manual_sas_interactive(target, Box::new(FixedSas(true)))
+        .unwrap();
+    assert_eq!(paired.device_id, b.device_id());
 
     a.stop();
     b.stop();

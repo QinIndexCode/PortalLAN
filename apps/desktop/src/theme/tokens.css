@@ -22,6 +22,7 @@
   --led-error-soft: rgba(184, 59, 59, 0.10);
   --font-sans: "Segoe UI Variable Text", "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
   --font-mono: "JetBrains Mono", "Cascadia Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 :root[data-theme="dark"] {
@@ -70,6 +71,13 @@ body,
 .mono {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
+  user-select: text;
+}
+
+input,
+textarea,
+[data-selectable] {
+  user-select: text;
 }
 
 .led {
@@ -90,4 +98,117 @@ body,
 .scroll-area::-webkit-scrollbar-thumb {
   background: var(--border-strong);
   border-radius: 999px;
+}
+
+@keyframes pl-fade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes pl-view-rise {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes pl-drawer-slide {
+  from { opacity: 0; transform: translateX(14px); }
+  to { opacity: 1; transform: translateX(0); }
+}
+
+@keyframes pl-panel-drop {
+  from { opacity: 0; transform: translateY(-5px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes pl-modal-pop {
+  from { opacity: 0; transform: translateY(6px) scale(0.975); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+@keyframes pl-menu-pop {
+  from { opacity: 0; transform: translateY(-4px) scale(0.96); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+.pl-view-enter {
+  animation: pl-view-rise 220ms var(--ease-out) both;
+}
+
+.pl-drawer-enter {
+  animation: pl-drawer-slide 220ms var(--ease-out) both;
+}
+
+.pl-backdrop-enter {
+  animation: pl-fade 180ms var(--ease-out) both;
+}
+
+.pl-modal-enter {
+  animation: pl-modal-pop 200ms var(--ease-out) both;
+}
+
+.pl-panel-enter {
+  animation: pl-panel-drop 190ms var(--ease-out) both;
+}
+
+.pl-menu-enter {
+  transform-origin: top right;
+  animation: pl-menu-pop 150ms var(--ease-out) both;
+}
+
+.pl-press {
+  transition: opacity 150ms var(--ease-out), background-color 150ms var(--ease-out),
+    border-color 150ms var(--ease-out), color 150ms var(--ease-out),
+    transform 120ms var(--ease-out);
+}
+.pl-press:active:not(:disabled) {
+  transform: scale(0.985);
+}
+
+.pl-accordion-chevron {
+  transition: transform 240ms var(--ease-out);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.pl-accordion[data-open="true"] .pl-accordion-chevron {
+  transform: rotate(90deg);
+}
+
+.pl-accordion-panel {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows 260ms var(--ease-out);
+}
+.pl-accordion[data-open="true"] .pl-accordion-panel {
+  grid-template-rows: 1fr;
+}
+
+.pl-accordion-inner {
+  overflow: hidden;
+}
+
+.pl-accordion-content {
+  opacity: 0;
+  transform: translateY(-4px);
+  transition: opacity 200ms var(--ease-out), transform 240ms var(--ease-out);
+}
+.pl-accordion[data-open="true"] .pl-accordion-content {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pl-view-enter,
+  .pl-drawer-enter,
+  .pl-backdrop-enter,
+  .pl-modal-enter,
+  .pl-panel-enter,
+  .pl-menu-enter,
+  .pl-press,
+  .pl-accordion-chevron,
+  .pl-accordion-panel,
+  .pl-accordion-content {
+    animation: none !important;
+    transition: none !important;
+  }
 }
