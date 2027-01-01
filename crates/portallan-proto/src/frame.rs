@@ -18,6 +18,7 @@ pub enum FrameType {
     PairResult = 0x05,
     Rekey = 0x06,
     Goodbye = 0x07,
+    SpeedLimitUpdate = 0x08,
 
     TransferOffer = 0x10,
     TransferAnswer = 0x11,
@@ -45,6 +46,7 @@ impl FrameType {
             0x05 => Some(Self::PairResult),
             0x06 => Some(Self::Rekey),
             0x07 => Some(Self::Goodbye),
+            0x08 => Some(Self::SpeedLimitUpdate),
             0x10 => Some(Self::TransferOffer),
             0x11 => Some(Self::TransferAnswer),
             0x20 => Some(Self::FileOpen),
@@ -296,5 +298,14 @@ mod tests {
 
         let eof = encode_stream_eof(9_999_999, &digest);
         assert_eq!(decode_stream_eof(&eof).unwrap(), (9_999_999, digest));
+    }
+
+    #[test]
+    fn speed_limit_update_frame_type_roundtrips() {
+        assert_eq!(FrameType::from_u8(0x08), Some(FrameType::SpeedLimitUpdate));
+        let f = Frame::new(FrameType::SpeedLimitUpdate, 3, vec![1, 2, 3]);
+        let raw = f.encode().unwrap();
+        assert_eq!(raw[1], 0x08);
+        assert_eq!(Frame::decode(&raw).unwrap(), f);
     }
 }

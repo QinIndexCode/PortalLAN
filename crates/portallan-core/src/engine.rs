@@ -20,7 +20,7 @@ use portallan_crypto::sas::{derive_discovery_key, derive_sas};
 use portallan_proto::frame::{Frame, FrameType};
 use portallan_proto::message::{
     decode_cbor, encode_cbor, DeviceKind, PairMode, PairResultMsg, PairStatus, PairSubmitMsg,
-    ReceiveDestination, TextAckMsg, TransferSource,
+    ReceiveDestination, SpeedLimitMode, TextAckMsg, TransferSource,
 };
 use portallan_proto::{HandshakeMode, DEFAULT_TCP_PORT, OFFLINE_QUEUE_TTL_SECS, PAIR_WINDOW_SECS};
 use rand::RngCore;
@@ -42,6 +42,8 @@ const AUTO_RECONNECT_POLL: Duration = Duration::from_secs(10);
 const AUTO_RECONNECT_BACKOFF_MAX: Duration = Duration::from_secs(30);
 const MAX_CONCURRENT_SAS_VERIFIERS: usize = 4;
 const MAX_CONCURRENT_SAS_PER_IP: usize = 1;
+/// Bounded wait for a superseded session to finish abort/finalize teardown before replacement.
+const SESSION_TEARDOWN_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 pub struct NodeConfig {
@@ -152,6 +154,7 @@ pub struct PortalNode {
     discovery: Arc<Mutex<Option<Arc<StealthDiscovery>>>>,
     listen_addr: Arc<Mutex<Option<SocketAddr>>>,
     shutdown_tx: broadcast::Sender<()>,
+    speed_mode: Arc<std::sync::RwLock<SpeedLimitMode>>,
 }
 
 impl PortalNode {
@@ -194,6 +197,7 @@ impl PortalNode {
             discovery: Arc::new(Mutex::new(None)),
             listen_addr: Arc::new(Mutex::new(None)),
             shutdown_tx,
+            speed_mode: Arc::new(std::sync::RwLock::new(SpeedLimitMode::Unlimited)),
         })
     }
 
@@ -281,6 +285,7 @@ impl PortalNode {
                     let lg_d = self.ledger.clone();
                     let ss_d = self.sessions.clone();
                     let ev_d = self.events.clone();
+                    let sm_d = self.speed_mode.clone();
                     tokio::spawn(async move {
                         loop {
                             tokio::select! {
@@ -310,9 +315,10 @@ impl PortalNode {
                                                     let lg2 = lg_d.clone();
                                                     let ss2 = ss_d.clone();
                                                     let ev2 = ev_d.clone();
+                                                    let sm2 = sm_d.clone();
                                                     tokio::spawn(async move {
                                                         let _ = connect_paired_with(
-                                                            &id2, &db2, &st2, &lg2, &ss2, &ev2, &peer_id_hex, Some(addr),
+                                                            &id2, &db2, &st2, &lg2, &ss2, &ev2, &peer_id_hex, Some(addr), &sm2,
                                                         ).await;
                                                     });
                                                 }
@@ -336,6 +342,7 @@ impl PortalNode {
                     let lg_rc = self.ledger.clone();
                     let ss_rc = self.sessions.clone();
                     let ev_rc = self.events.clone();
+                    let sm_rc = self.speed_mode.clone();
                     tokio::spawn(async move {
                         let mut fail_counts: HashMap<String, u32> = HashMap::new();
                         let mut next_try: HashMap<String, Instant> = HashMap::new();
@@ -368,7 +375,7 @@ impl PortalNode {
                                     continue;
                                 }
                                 match connect_paired_with(
-                                    &id_rc, &db_rc, &st_rc, &lg_rc, &ss_rc, &ev_rc, &peer.device_id, None,
+                                    &id_rc, &db_rc, &st_rc, &lg_rc, &ss_rc, &ev_rc, &peer.device_id, None, &sm_rc,
                                 ).await {
                                     Ok(()) => {
                                         fail_counts.remove(&peer.device_id);
@@ -414,6 +421,7 @@ impl PortalNode {
         let events = self.events.clone();
         let discovery = self.discovery.clone();
         let config = self.config.clone();
+        let speed_mode = self.speed_mode.clone();
 
         tokio::spawn(async move {
             loop {
@@ -441,9 +449,10 @@ impl PortalNode {
                         let ev = events.clone();
                         let dc = discovery.clone();
                         let cfg = config.clone();
+                        let sm = speed_mode.clone();
                         tokio::spawn(async move {
                             if let Err(e) = handle_incoming_tcp(
-                                stream, remote_addr, port, cfg, id, v, vd, db2, st, lg, gt, ssem, ss, ev, dc
+                                stream, remote_addr, port, cfg, id, v, vd, db2, st, lg, gt, ssem, ss, ev, dc, sm
                             ).await {
                                 tracing::debug!("incoming TCP {remote_addr} rejected/failed: {e}");
                             }
@@ -617,7 +626,7 @@ impl PortalNode {
         };
         self.persist_paired_device(&rec, *disc_key).await?;
 
-        let session = ActiveSession::spawn(
+        let session = ActiveSession::spawn_with_speed(
             peer_id_hex.clone(),
             stream,
             transport,
@@ -625,6 +634,7 @@ impl PortalNode {
             self.ledger.clone(),
             self.db.clone(),
             self.events.clone(),
+            self.speed_mode.clone(),
         );
         install_session(&self.sessions, &self.db, &peer_id_hex, session.clone(), false).await;
         session
@@ -721,7 +731,7 @@ impl PortalNode {
         };
         self.persist_paired_device(&rec, *disc_key).await?;
 
-        let session = ActiveSession::spawn(
+        let session = ActiveSession::spawn_with_speed(
             peer_id_hex.clone(),
             stream,
             transport,
@@ -729,6 +739,7 @@ impl PortalNode {
             self.ledger.clone(),
             self.db.clone(),
             self.events.clone(),
+            self.speed_mode.clone(),
         );
         install_session(&self.sessions, &self.db, &peer_id_hex, session.clone(), false).await;
         session
@@ -769,13 +780,58 @@ impl PortalNode {
             &self.events,
             peer_device_id,
             override_addr,
+            &self.speed_mode,
         )
         .await
     }
 
+    /// Returns the current local speed-limit preset.
+    pub fn speed_limit_mode(&self) -> SpeedLimitMode {
+        *self.speed_mode.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Returns the active session's negotiated effective rate limit and source, if online.
+    pub async fn effective_speed_limit(
+        &self,
+        peer_device_id: &str,
+    ) -> Option<(Option<u64>, crate::transfer::rate::SpeedLimitSource)> {
+        let session = self.sessions.lock().await.get(peer_device_id).cloned()?;
+        if session.is_closed() {
+            return None;
+        }
+        Some(session.effective_speed_limit())
+    }
+
+    /// Updates the local speed-limit preset and pushes a live update to all online capable peers.
+    pub async fn set_speed_limit_mode(&self, mode: SpeedLimitMode) {
+        let mode = mode.normalized();
+        *self.speed_mode.write().unwrap_or_else(|e| e.into_inner()) = mode;
+        let sessions: Vec<Arc<ActiveSession>> = self
+            .sessions
+            .lock()
+            .await
+            .values()
+            .cloned()
+            .collect();
+        for s in sessions {
+            if !s.is_closed() {
+                s.refresh_local_speed_mode().await;
+            }
+        }
+    }
+
     pub async fn disconnect_peer(&self, peer_device_id: &str) {
-        if let Some(s) = self.sessions.lock().await.remove(peer_device_id) {
-            s.close_gracefully().await;
+        // Hold the sessions lock across teardown so a concurrent reconnect cannot install and
+        // activate a replacement session while this session is still aborting sinks.
+        let mut sessions = self.sessions.lock().await;
+        if let Some(s) = sessions.remove(peer_device_id) {
+            s.mark_superseded_and_close().await;
+            if !s.wait_terminated_timeout(SESSION_TEARDOWN_WAIT).await {
+                tracing::warn!(
+                    peer = %peer_device_id,
+                    "disconnect_peer timed out waiting for session teardown"
+                );
+            }
         }
     }
 
@@ -1067,25 +1123,43 @@ async fn install_session(
     new_session: Arc<ActiveSession>,
     require_unrevoked: bool,
 ) -> bool {
-    let old_opt = {
-        let mut map = sessions.lock().await;
-        if require_unrevoked {
-            let still_trusted = db
-                .get_paired_device(peer_id_hex)
-                .ok()
-                .flatten()
-                .is_some_and(|r| !r.revoked);
-            if !still_trusted {
-                drop(map);
-                new_session.mark_superseded_and_close().await;
-                return false;
+    // Serialize session lifecycle per peer by holding the sessions lock across the old
+    // session's teardown + activation of the new session. Old teardown never locks `sessions`,
+    // so this cannot deadlock, and concurrent installs cannot activate out of order.
+    let mut map = sessions.lock().await;
+    if require_unrevoked {
+        let still_trusted = db
+            .get_paired_device(peer_id_hex)
+            .ok()
+            .flatten()
+            .is_some_and(|r| !r.revoked);
+        if !still_trusted {
+            drop(map);
+            new_session.mark_superseded_and_close().await;
+            if !new_session.wait_terminated_timeout(SESSION_TEARDOWN_WAIT).await {
+                tracing::warn!(
+                    peer = %peer_id_hex,
+                    "rejected session timed out waiting for teardown"
+                );
             }
+            return false;
         }
-        map.insert(peer_id_hex.to_string(), new_session)
-    };
-    if let Some(old) = old_opt {
-        old.mark_superseded_and_close().await;
     }
+    if let Some(old) = map.get(peer_id_hex).cloned() {
+        old.mark_superseded_and_close().await;
+        // Wait until the previous session finished aborting its sinks (including
+        // `sync_pending_idx` and releasing `ActiveStemGuard`) before the replacement session
+        // is allowed to process frames / open the same staging stem.
+        if !old.wait_terminated_timeout(SESSION_TEARDOWN_WAIT).await {
+            tracing::warn!(
+                peer = %peer_id_hex,
+                "timed out waiting for superseded session teardown"
+            );
+        }
+    }
+    map.insert(peer_id_hex.to_string(), new_session.clone());
+    new_session.activate();
+    drop(map);
     true
 }
 
@@ -1144,6 +1218,7 @@ async fn connect_paired_with(
     events: &broadcast::Sender<NodeEvent>,
     peer_device_id: &str,
     override_addr: Option<SocketAddr>,
+    speed_mode: &Arc<std::sync::RwLock<SpeedLimitMode>>,
 ) -> Result<(), CoreError> {
     if let Some(sess) = sessions.lock().await.get(peer_device_id) {
         if !sess.is_closed() {
@@ -1189,7 +1264,7 @@ async fn connect_paired_with(
 
     let _ = db.update_last_addr(peer_device_id, &target_addr.to_string(), now_unix());
 
-    let session = ActiveSession::spawn(
+    let session = ActiveSession::spawn_with_speed(
         peer_device_id.to_string(),
         stream,
         transport,
@@ -1197,6 +1272,7 @@ async fn connect_paired_with(
         ledger.clone(),
         db.clone(),
         events.clone(),
+        speed_mode.clone(),
     );
     if !install_session(sessions, db, peer_device_id, session.clone(), true).await {
         return Err(CoreError::UntrustedPeer);
@@ -1222,6 +1298,7 @@ async fn handle_incoming_tcp(
     sessions: Arc<Mutex<HashMap<String, Arc<ActiveSession>>>>,
     events: broadcast::Sender<NodeEvent>,
     discovery: Arc<Mutex<Option<Arc<StealthDiscovery>>>>,
+    speed_mode: Arc<std::sync::RwLock<SpeedLimitMode>>,
 ) -> Result<(), CoreError> {
     let mode = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_handshake_mode(&mut stream))
         .await
@@ -1365,7 +1442,7 @@ async fn handle_incoming_tcp(
             };
             commit_paired_device(&vault, &vault_data, &db, &discovery, &rec, *disc_key).await?;
 
-            let session = ActiveSession::spawn(
+            let session = ActiveSession::spawn_with_speed(
                 peer_id_hex.clone(),
                 stream,
                 transport,
@@ -1373,6 +1450,7 @@ async fn handle_incoming_tcp(
                 ledger,
                 db.clone(),
                 events,
+                speed_mode,
             );
             install_session(&sessions, &db, &peer_id_hex, session, false).await;
             Ok(())
@@ -1430,6 +1508,7 @@ async fn handle_incoming_tcp(
                 db.clone(),
                 events,
                 Some(first_frame),
+                speed_mode,
             );
             if !install_session(&sessions, &db, &peer_id_hex, session, true).await {
                 return Err(CoreError::UntrustedPeer);

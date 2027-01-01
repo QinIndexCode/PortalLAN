@@ -143,6 +143,34 @@ export function DeviceCard({
                   ? t("common.online")
                   : formatShortRelTime(device.last_seen_unix, t("common.justNow"))}
               </span>
+              {device.online &&
+                (device.effective_speed_bps || device.speed_limit_source === "auto") && (
+                  <>
+                    <span>·</span>
+                    <span className="rounded-[4px] bg-[var(--bg-tint)] px-1 text-[9.5px] text-[var(--ink-secondary)]">
+                      {(() => {
+                        const rate = device.effective_speed_bps
+                          ? `${Math.max(1, Math.round(device.effective_speed_bps / 1_000_000))} MB/s`
+                          : "";
+                        if (device.speed_limit_source === "peer" && rate) {
+                          return t("device.speedCapPeer", { rate });
+                        }
+                        if (device.speed_limit_source === "local" && rate) {
+                          return t("device.speedCapLocal", { rate });
+                        }
+                        if (device.speed_limit_source === "both" && rate) {
+                          return t("device.speedCapBoth", { rate });
+                        }
+                        if (device.speed_limit_source === "auto") {
+                          return rate
+                            ? t("device.speedCapAutoVal", { rate })
+                            : t("device.speedCapAuto");
+                        }
+                        return rate;
+                      })()}
+                    </span>
+                  </>
+                )}
             </div>
           </div>
         </div>

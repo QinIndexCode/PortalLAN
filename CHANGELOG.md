@@ -2,6 +2,19 @@
 
 All notable changes to PortalLAN are documented in this file.
 
+## [1.2.0] - 2027-01-01
+
+### Added
+- **P0 transfer throughput upgrades**: sliding sender chunk window honoring `ChunkAck.window_credit` (`1..=4`, out-of-order ack removal), batched `.part`/`.resume.idx` `sync_data()` (`8 MiB` / `64` records, strict data-sync-before-index invariant), sequential in-memory BLAKE3 fast path (bounded to prevent OOM), `256 KiB` `BufReader`/`BufWriter` with reusable ciphertext buffers, and `1 MiB` TCP socket buffers.
+- **Dual-end live speed limiting & Auto congestion control**: `Unlimited`, `Auto` (tagged `Ping/Pong` RTT probes with 300s decaying baseline), `Balanced` (`40 MB/s`), `Gentle` (`15 MB/s`), and `Custom` (`1–1000 MB/s`), negotiated via `min(sender, receiver)` over `HelloMsg` + `SpeedLimitUpdate` (`0x08`, backward-compatible with `v1.1.x`).
+- **Desktop & Android speed UI**: persisted 5-mode preset selectors, monospace effective-limit badges (`local`/`peer`/`both`/`auto`), and restrained peer-limit change notifications.
+
+### Fixed
+- Serialized peer session teardown/activation (`activated`/`terminated` gates) to eliminate rapid-reconnect `ActiveStemGuard` races while preventing deadlocks.
+- Emitted `NodeEvent::PeerConnected` only after session activation succeeds.
+- Handled partial `.resume.idx` write failures cleanly without duplicate index records.
+- Automatically pruned stale cached `PortalLAN-*.apk` / `.part` files and included APK cache in Settings cleanup.
+
 ## [1.1.2] - 2026-12-31
 
 ### Fixed

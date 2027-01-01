@@ -18,6 +18,7 @@ use portallan_core::storage::{
     FileOpenSpec, FileSink, LocalFsReceiveStorage, ReceiveStorage, ResumeState, SpaceReservation,
     StorageError, VolumeSpaceInfo,
 };
+use portallan_core::transfer::rate::SpeedLimitSource;
 use portallan_core::transfer::session::ProgressCallback;
 use portallan_core::transfer::{FileSendOutcome, SendItem};
 use portallan_core::{NodeConfig, NodeEvent, PortalNode};
@@ -25,7 +26,9 @@ use portallan_crypto::identity::short_fingerprint_for_id;
 use portallan_mcp::{
     ConfirmCallback, ConfirmRequest, GuardPolicy, McpServer, McpServerHandle, McpState,
 };
-use portallan_proto::message::{DeviceKind, ReceiveDestination, TransferSource};
+use portallan_proto::message::{
+    DeviceKind, ReceiveDestination, SpeedLimitMode, TransferSource,
+};
 use portallan_proto::{DEFAULT_TCP_PORT, DEFAULT_UDP_PORT, ORPHAN_PART_TTL_SECS};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -164,6 +167,8 @@ struct AppSettings {
     last_update_check_unix: Option<i64>,
     #[serde(default)]
     update_etag: Option<String>,
+    #[serde(default)]
+    speed_limit_mode: SpeedLimitMode,
 }
 
 impl Default for AppSettings {
@@ -180,6 +185,7 @@ impl Default for AppSettings {
             snoozed_until_unix: None,
             last_update_check_unix: None,
             update_etag: None,
+            speed_limit_mode: SpeedLimitMode::Unlimited,
         }
     }
 }
@@ -215,6 +221,7 @@ struct LocalNodeStatus {
     app_version: String,
     proto_version: u8,
     ignored_version: Option<String>,
+    speed_limit_mode: SpeedLimitMode,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -231,6 +238,18 @@ struct PairedDeviceView {
     agent_send_allowed: bool,
     peer_app_version: Option<String>,
     peer_proto_version: Option<u8>,
+    effective_speed_bps: Option<u64>,
+    speed_limit_source: String,
+}
+
+fn speed_source_key(src: SpeedLimitSource) -> &'static str {
+    match src {
+        SpeedLimitSource::Unlimited => "unlimited",
+        SpeedLimitSource::Local => "local",
+        SpeedLimitSource::Peer => "peer",
+        SpeedLimitSource::Both => "both",
+        SpeedLimitSource::Auto => "auto",
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1168,6 +1187,7 @@ async fn get_status(state: State<'_, AppState>) -> Result<LocalNodeStatus, Strin
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         proto_version: portallan_proto::PROTO_VERSION,
         ignored_version: settings.ignored_version,
+        speed_limit_mode: state.node.speed_limit_mode(),
     })
 }
 
@@ -1191,6 +1211,16 @@ async fn list_devices(state: State<'_, AppState>) -> Result<Vec<PairedDeviceView
         } else {
             (None, None)
         };
+        let (effective_speed_bps, speed_limit_source) = if online {
+            state
+                .node
+                .effective_speed_limit(&d.device_id)
+                .await
+                .map(|(bps, src)| (bps, speed_source_key(src).to_string()))
+                .unwrap_or((None, "unlimited".to_string()))
+        } else {
+            (None, "unlimited".to_string())
+        };
         let mcp_active = live.iter().any(|t| {
             t.peer_device_id == d.device_id
                 && t.status == "in_progress"
@@ -1213,6 +1243,8 @@ async fn list_devices(state: State<'_, AppState>) -> Result<Vec<PairedDeviceView
             agent_send_allowed: d.agent_send_allowed,
             peer_app_version,
             peer_proto_version,
+            effective_speed_bps,
+            speed_limit_source,
         });
     }
     Ok(out)
@@ -1988,6 +2020,21 @@ async fn get_bridge_config_snippet(state: State<'_, AppState>) -> Result<String,
 }
 
 #[tauri::command]
+async fn set_speed_limit_mode(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mode: SpeedLimitMode,
+) -> Result<SpeedLimitMode, String> {
+    let normalized = mode.normalized();
+    let mut s_new = state.settings.read().await.clone();
+    s_new.speed_limit_mode = normalized;
+    persist_settings_if_safe(&state, &s_new).await;
+    state.node.set_speed_limit_mode(normalized).await;
+    let _ = app.emit("state-updated", ());
+    Ok(normalized)
+}
+
+#[tauri::command]
 async fn apply_window_theme(app: AppHandle, window: tauri::WebviewWindow, theme: String) -> Result<bool, String> {
     let is_dark = theme == "dark";
     let mut rounded = false;
@@ -2385,6 +2432,13 @@ fn main() {
                         Box::pin(async move { prompt_sas_dialog(&a, &w, code, label).await })
                     })))
                     .await;
+                let init_speed_mode = handle_bg
+                    .state::<AppState>()
+                    .settings
+                    .read()
+                    .await
+                    .speed_limit_mode;
+                node_bg.set_speed_limit_mode(init_speed_mode).await;
                 let _ = node_bg.start().await;
                 let cur_whitelist = handle_bg
                     .state::<AppState>()
@@ -2484,6 +2538,28 @@ fn main() {
                                 )
                                 .await;
                             }
+                        }
+                        NodeEvent::EffectiveSpeedLimitChanged {
+                            peer_device_id,
+                            effective_bps,
+                            source,
+                        } => {
+                            let peer_alias = node_bg
+                                .db()
+                                .get_paired_device(&peer_device_id)
+                                .ok()
+                                .flatten()
+                                .map(|d| d.alias)
+                                .unwrap_or_else(|| peer_device_id.chars().take(8).collect());
+                            let _ = handle_bg.emit(
+                                "speed-limit-changed",
+                                serde_json::json!({
+                                    "peer_device_id": peer_device_id,
+                                    "peer_alias": peer_alias,
+                                    "effective_bps": effective_bps,
+                                    "source": speed_source_key(source),
+                                }),
+                            );
                         }
                         _ => {}
                     }
@@ -2587,6 +2663,7 @@ fn main() {
             download_and_share_latest_apk,
             pick_and_share_local_apk,
             stop_temp_apk_server,
+            set_speed_limit_mode,
             apply_window_theme,
             hide_window,
             quit_app,

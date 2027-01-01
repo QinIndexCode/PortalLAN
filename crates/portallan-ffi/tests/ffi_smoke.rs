@@ -213,3 +213,68 @@ fn ffi_interactive_sas_pairing_reject_and_accept() {
     a.stop();
     b.stop();
 }
+
+#[test]
+fn ffi_speed_limit_five_modes_and_invalid_kind() {
+    use portallan_proto::message::MIN_CUSTOM_SPEED_BPS;
+
+    let cfg = tempfile::tempdir().unwrap();
+    let recv = tempfile::tempdir().unwrap();
+    let client = PortalLanClient::new(
+        "Android-Speed".into(),
+        cfg.path().display().to_string(),
+        recv.path().display().to_string(),
+        0,
+        0,
+        false,
+        Box::new(MemKeystore(Arc::new(Mutex::new(None)))),
+        Box::new(FakeSpace),
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(client.get_speed_limit_mode().kind, "unlimited");
+    assert_eq!(client.get_speed_limit_mode().custom_bps, None);
+
+    let cases: [(&str, u64, Option<u64>); 5] = [
+        ("unlimited", 0, None),
+        ("auto", 0, None),
+        ("balanced", 0, None),
+        ("gentle", 0, None),
+        ("custom", 15_000_000, Some(15_000_000)),
+    ];
+    for (kind, input_bps, expected_custom) in cases {
+        let mode = client
+            .set_speed_limit_mode(kind.to_string(), input_bps)
+            .unwrap();
+        assert_eq!(mode.kind, kind);
+        assert_eq!(mode.custom_bps, expected_custom);
+        let roundtrip = client.get_speed_limit_mode();
+        assert_eq!(roundtrip.kind, kind);
+        assert_eq!(roundtrip.custom_bps, expected_custom);
+    }
+
+    // Custom tiny value is clamped by the core to the 1 MiB/s floor.
+    let clamped = client
+        .set_speed_limit_mode("custom".into(), 123)
+        .unwrap();
+    assert_eq!(clamped.kind, "custom");
+    assert_eq!(clamped.custom_bps, Some(MIN_CUSTOM_SPEED_BPS));
+
+    // Unknown peer returns None.
+    assert!(client.get_effective_speed_limit("no-such-peer".into()).is_none());
+
+    let err = client
+        .set_speed_limit_mode("turbo".into(), 0)
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("unsupported speed limit mode") && msg.contains("turbo"),
+        "unexpected error: {msg}"
+    );
+    // Failed setter must not mutate the active mode.
+    assert_eq!(client.get_speed_limit_mode().kind, "custom");
+    assert_eq!(client.get_speed_limit_mode().custom_bps, Some(MIN_CUSTOM_SPEED_BPS));
+
+    client.stop();
+}

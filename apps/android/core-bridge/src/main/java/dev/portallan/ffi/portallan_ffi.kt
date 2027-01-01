@@ -884,6 +884,12 @@ internal open class UniffiVTableCallbackInterfaceSasConfirmCallback(
 
 
 
+
+
+
+
+
+
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -928,6 +934,10 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_portallan_ffi_fn_method_portallanclient_drain_events(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_portallan_ffi_fn_method_portallanclient_get_effective_speed_limit(`ptr`: Pointer,`peerDeviceId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_portallan_ffi_fn_method_portallanclient_get_speed_limit_mode(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_portallan_ffi_fn_method_portallanclient_list_history(`ptr`: Pointer,`limit`: Int,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_portallan_ffi_fn_method_portallanclient_list_paired_devices(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
@@ -958,6 +968,8 @@ internal interface UniffiLib : Library {
     ): Unit
     fun uniffi_portallan_ffi_fn_method_portallanclient_set_sas_verifier(`ptr`: Pointer,`verifier`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    fun uniffi_portallan_ffi_fn_method_portallanclient_set_speed_limit_mode(`ptr`: Pointer,`modeKind`: RustBuffer.ByValue,`customBps`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_portallan_ffi_fn_method_portallanclient_short_fingerprint(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_portallan_ffi_fn_method_portallanclient_start(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
@@ -1106,6 +1118,10 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_portallan_ffi_checksum_method_portallanclient_drain_events(
     ): Short
+    fun uniffi_portallan_ffi_checksum_method_portallanclient_get_effective_speed_limit(
+    ): Short
+    fun uniffi_portallan_ffi_checksum_method_portallanclient_get_speed_limit_mode(
+    ): Short
     fun uniffi_portallan_ffi_checksum_method_portallanclient_list_history(
     ): Short
     fun uniffi_portallan_ffi_checksum_method_portallanclient_list_paired_devices(
@@ -1135,6 +1151,8 @@ internal interface UniffiLib : Library {
     fun uniffi_portallan_ffi_checksum_method_portallanclient_set_agent_send_allowed(
     ): Short
     fun uniffi_portallan_ffi_checksum_method_portallanclient_set_sas_verifier(
+    ): Short
+    fun uniffi_portallan_ffi_checksum_method_portallanclient_set_speed_limit_mode(
     ): Short
     fun uniffi_portallan_ffi_checksum_method_portallanclient_short_fingerprint(
     ): Short
@@ -1200,6 +1218,12 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_portallan_ffi_checksum_method_portallanclient_drain_events() != 21422.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_portallan_ffi_checksum_method_portallanclient_get_effective_speed_limit() != 16517.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_portallan_ffi_checksum_method_portallanclient_get_speed_limit_mode() != 31542.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_portallan_ffi_checksum_method_portallanclient_list_history() != 21526.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1243,6 +1267,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_portallan_ffi_checksum_method_portallanclient_set_sas_verifier() != 37612.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_portallan_ffi_checksum_method_portallanclient_set_speed_limit_mode() != 22553.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_portallan_ffi_checksum_method_portallanclient_short_fingerprint() != 52144.toShort()) {
@@ -1723,6 +1750,13 @@ public interface PortalLanClientInterface {
     
     fun `drainEvents`(): List<FfiEvent>
     
+    /**
+     * Returns the negotiated effective limit for an online paired peer (`None` if offline/unknown).
+     */
+    fun `getEffectiveSpeedLimit`(`peerDeviceId`: kotlin.String): FfiSpeedLimit?
+    
+    fun `getSpeedLimitMode`(): FfiSpeedLimitMode
+    
     fun `listHistory`(`limit`: kotlin.UInt): List<FfiTransferSummary>
     
     fun `listPairedDevices`(): List<FfiDeviceInfo>
@@ -1758,6 +1792,11 @@ public interface PortalLanClientInterface {
     fun `setAgentSendAllowed`(`deviceId`: kotlin.String, `allowed`: kotlin.Boolean)
     
     fun `setSasVerifier`(`verifier`: SasConfirmCallback?)
+    
+    /**
+     * Applies one of the five speed presets to the local node and pushes live updates to peers.
+     */
+    fun `setSpeedLimitMode`(`modeKind`: kotlin.String, `customBps`: kotlin.ULong): FfiSpeedLimitMode
     
     fun `shortFingerprint`(): kotlin.String
     
@@ -1940,6 +1979,33 @@ open class PortalLanClient: Disposable, AutoCloseable, PortalLanClientInterface 
     callWithPointer {
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_portallan_ffi_fn_method_portallanclient_drain_events(
+        it, _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Returns the negotiated effective limit for an online paired peer (`None` if offline/unknown).
+     */override fun `getEffectiveSpeedLimit`(`peerDeviceId`: kotlin.String): FfiSpeedLimit? {
+            return FfiConverterOptionalTypeFfiSpeedLimit.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_portallan_ffi_fn_method_portallanclient_get_effective_speed_limit(
+        it, FfiConverterString.lower(`peerDeviceId`),_status)
+}
+    }
+    )
+    }
+    
+
+    override fun `getSpeedLimitMode`(): FfiSpeedLimitMode {
+            return FfiConverterTypeFfiSpeedLimitMode.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_portallan_ffi_fn_method_portallanclient_get_speed_limit_mode(
         it, _status)
 }
     }
@@ -2138,6 +2204,22 @@ open class PortalLanClient: Disposable, AutoCloseable, PortalLanClientInterface 
 }
     }
     
+    
+
+    
+    /**
+     * Applies one of the five speed presets to the local node and pushes live updates to peers.
+     */
+    @Throws(FfiException::class)override fun `setSpeedLimitMode`(`modeKind`: kotlin.String, `customBps`: kotlin.ULong): FfiSpeedLimitMode {
+            return FfiConverterTypeFfiSpeedLimitMode.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_portallan_ffi_fn_method_portallanclient_set_speed_limit_mode(
+        it, FfiConverterString.lower(`modeKind`),FfiConverterULong.lower(`customBps`),_status)
+}
+    }
+    )
+    }
     
 
     override fun `shortFingerprint`(): kotlin.String {
@@ -2562,6 +2644,82 @@ public object FfiConverterTypeFfiSpaceSummary: FfiConverterRustBuffer<FfiSpaceSu
             FfiConverterULong.write(value.`availableBytes`, buf)
             FfiConverterULong.write(value.`watermarkBytes`, buf)
             FfiConverterULong.write(value.`reclaimableOrphanBytes`, buf)
+    }
+}
+
+
+
+data class FfiSpeedLimit (
+    /**
+     * Effective negotiated send limit in bytes/sec (`None` = unlimited).
+     */
+    var `effectiveBps`: kotlin.ULong?, 
+    /**
+     * "unlimited" | "local" | "peer" | "both" | "auto"
+     */
+    var `source`: kotlin.String
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiSpeedLimit: FfiConverterRustBuffer<FfiSpeedLimit> {
+    override fun read(buf: ByteBuffer): FfiSpeedLimit {
+        return FfiSpeedLimit(
+            FfiConverterOptionalULong.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiSpeedLimit) = (
+            FfiConverterOptionalULong.allocationSize(value.`effectiveBps`) +
+            FfiConverterString.allocationSize(value.`source`)
+    )
+
+    override fun write(value: FfiSpeedLimit, buf: ByteBuffer) {
+            FfiConverterOptionalULong.write(value.`effectiveBps`, buf)
+            FfiConverterString.write(value.`source`, buf)
+    }
+}
+
+
+
+data class FfiSpeedLimitMode (
+    /**
+     * "unlimited" | "auto" | "balanced" | "gentle" | "custom"
+     */
+    var `kind`: kotlin.String, 
+    /**
+     * Present only when `kind == "custom"` (already clamped to >= 1 MiB/s by the core).
+     */
+    var `customBps`: kotlin.ULong?
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiSpeedLimitMode: FfiConverterRustBuffer<FfiSpeedLimitMode> {
+    override fun read(buf: ByteBuffer): FfiSpeedLimitMode {
+        return FfiSpeedLimitMode(
+            FfiConverterString.read(buf),
+            FfiConverterOptionalULong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiSpeedLimitMode) = (
+            FfiConverterString.allocationSize(value.`kind`) +
+            FfiConverterOptionalULong.allocationSize(value.`customBps`)
+    )
+
+    override fun write(value: FfiSpeedLimitMode, buf: ByteBuffer) {
+            FfiConverterString.write(value.`kind`, buf)
+            FfiConverterOptionalULong.write(value.`customBps`, buf)
     }
 }
 
@@ -3143,6 +3301,38 @@ public object FfiConverterOptionalByteArray: FfiConverterRustBuffer<kotlin.ByteA
         } else {
             buf.put(1)
             FfiConverterByteArray.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalTypeFfiSpeedLimit: FfiConverterRustBuffer<FfiSpeedLimit?> {
+    override fun read(buf: ByteBuffer): FfiSpeedLimit? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeFfiSpeedLimit.read(buf)
+    }
+
+    override fun allocationSize(value: FfiSpeedLimit?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeFfiSpeedLimit.allocationSize(value)
+        }
+    }
+
+    override fun write(value: FfiSpeedLimit?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeFfiSpeedLimit.write(value, buf)
         }
     }
 }

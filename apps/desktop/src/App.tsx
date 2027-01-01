@@ -12,6 +12,7 @@ import type {
   PairedDeviceView,
   QrTicketView,
   SasConfirmPayload,
+  SpeedLimitChangedPayload,
   TransferRowView,
   UpdateInfo,
 } from "./types";
@@ -231,6 +232,21 @@ export default function App() {
     track(
       listen<UpdateInfo>("update-available", (e) => {
         if (e.payload) setAvailableUpdate(e.payload);
+      })
+    );
+    track(
+      listen<SpeedLimitChangedPayload>("speed-limit-changed", (e) => {
+        const { peer_alias, effective_bps, source } = e.payload;
+        if (source === "peer" && effective_bps && effective_bps > 0) {
+          const mb = Math.max(1, Math.round(effective_bps / 1_000_000));
+          showNoticeRef.current(
+            tRef.current("app.noticePeerSpeedLimit", {
+              alias: peer_alias,
+              rate: `${mb} MB/s`,
+            })
+          );
+        }
+        refresh();
       })
     );
     track(
@@ -494,7 +510,7 @@ export default function App() {
       {showUpdateModal && availableUpdate && (
         <UpdateModal
           update={availableUpdate}
-          currentVersion={status?.app_version ?? "1.1.2"}
+          currentVersion={status?.app_version ?? "1.2.0"}
           onUpdateNow={() => {
             api.openReleaseUrl(availableUpdate.html_url).catch((e) =>
               showNotice(t("app.noticeActionFailed", { err: String(e) }), true)

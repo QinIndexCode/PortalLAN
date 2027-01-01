@@ -41,6 +41,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.*
@@ -51,12 +53,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -68,13 +72,16 @@ import dev.portallan.R
 import dev.portallan.ffi.FfiDeviceInfo
 import dev.portallan.ffi.FfiQrTicket
 import dev.portallan.ffi.FfiSpaceSummary
+import dev.portallan.ffi.FfiSpeedLimit
 import dev.portallan.ffi.FfiTransferSummary
 import dev.portallan.ffi.SasConfirmCallback
 import dev.portallan.i18n.AppLocales
 import dev.portallan.i18n.AppThemePrefs
 import dev.portallan.i18n.ProvidePortalLocale
+import dev.portallan.service.AppSpeedLimitPrefs
 import dev.portallan.service.IncomingSasPrompt
 import dev.portallan.service.PortalLanService
+import dev.portallan.service.SpeedLimitSetting
 import dev.portallan.ui.theme.LocalPortalPalette
 import dev.portallan.ui.theme.PortalMark
 import dev.portallan.ui.theme.PortalPalette
@@ -88,6 +95,16 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Locale
+import kotlin.math.roundToLong
+
+private data class RefreshSnapshot(
+    val fingerprint: String,
+    val port: Int,
+    val devices: List<FfiDeviceInfo>,
+    val history: List<FfiTransferSummary>,
+    val space: FfiSpaceSummary?,
+    val speedLimits: Map<String, FfiSpeedLimit>,
+)
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -143,6 +160,8 @@ private fun PortalLanApp(dark: Boolean, onToggleTheme: () -> Unit) {
     var devices by remember { mutableStateOf<List<FfiDeviceInfo>>(emptyList()) }
     var history by remember { mutableStateOf<List<FfiTransferSummary>>(emptyList()) }
     var space by remember { mutableStateOf<FfiSpaceSummary?>(null) }
+    var speedLimits by remember { mutableStateOf<Map<String, FfiSpeedLimit>>(emptyMap()) }
+    var speedSetting by remember { mutableStateOf(AppSpeedLimitPrefs.load(ctx)) }
 
     var qrTicket by remember { mutableStateOf<FfiQrTicket?>(null) }
     var pairRemaining by remember { mutableIntStateOf(0) }
@@ -158,6 +177,7 @@ private fun PortalLanApp(dark: Boolean, onToggleTheme: () -> Unit) {
     val initError by PortalLanService.initError.collectAsState()
     val incomingSasPrompt by PortalLanService.pendingSasPrompt.collectAsState()
     val outgoingSasPrompt by PortalLanService.outgoingSasPrompt.collectAsState()
+    val peerSpeedLimitNotice by PortalLanService.peerSpeedLimitNotice.collectAsState()
     var confirmUnpairTarget by remember { mutableStateOf<FfiDeviceInfo?>(null) }
     var confirmResetIdentity by remember { mutableStateOf(false) }
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -182,20 +202,44 @@ private fun PortalLanApp(dark: Boolean, onToggleTheme: () -> Unit) {
                 val devs = runCatching { client.listPairedDevices() }.getOrDefault(emptyList())
                 val hist = runCatching { client.listHistory(25u) }.getOrDefault(emptyList())
                 val sp = runCatching { client.volumeSpaceSummary() }.getOrNull()
-                Triple(fp to lp, devs to hist, sp)
+                val limits = devs.mapNotNull { dev ->
+                    if (!dev.online) {
+                        null
+                    } else {
+                        runCatching { client.getEffectiveSpeedLimit(dev.deviceId) }
+                            .getOrNull()
+                            ?.let { dev.deviceId to it }
+                    }
+                }.toMap()
+                RefreshSnapshot(fp, lp, devs, hist, sp, limits)
             }
         }
-        snapshot.onSuccess { (idPair, lists, sp) ->
-            fingerprint = idPair.first
-            port = idPair.second
-            devices = lists.first
-            history = lists.second
-            space = sp
+        snapshot.onSuccess { snap ->
+            fingerprint = snap.fingerprint
+            port = snap.port
+            devices = snap.devices
+            history = snap.history
+            space = snap.space
+            speedLimits = snap.speedLimits
         }
     }
 
     fun refreshAll() {
         scope.launch { refreshAllOnce() }
+    }
+
+    LaunchedEffect(peerSpeedLimitNotice?.id) {
+        val notice = peerSpeedLimitNotice ?: return@LaunchedEffect
+        val alias = devices.firstOrNull { it.deviceId == notice.peerDeviceId }?.alias
+            ?: notice.peerDeviceId.take(8)
+        val bps = notice.effectiveBps
+        val msg = if (bps != null) {
+            ctx.getString(R.string.toast_peer_speed_limit, alias, formatSpeedRate(bps))
+        } else {
+            ctx.getString(R.string.toast_peer_speed_limit_unlimited, alias)
+        }
+        showToast(msg)
+        refreshAll()
     }
 
     LaunchedEffect(lifecycleOwner, initError) {
@@ -351,6 +395,23 @@ private fun PortalLanApp(dark: Boolean, onToggleTheme: () -> Unit) {
                 space = space,
                 standbyOn = standbyOn,
                 mcpRunning = mcpRunning,
+                speedSetting = speedSetting,
+                onApplySpeedLimit = { kind, customBps ->
+                    scope.launch {
+                        val res = withContext(Dispatchers.IO) {
+                            runCatching { PortalLanService.applySpeedLimitMode(ctx, kind, customBps) }
+                        }
+                        res.fold(
+                            onSuccess = {
+                                speedSetting = AppSpeedLimitPrefs.load(ctx)
+                                refreshAll()
+                            },
+                            onFailure = {
+                                showToast(it.message ?: ctx.getString(R.string.toast_unknown_error))
+                            }
+                        )
+                    }
+                },
                 onBack = { showSettings = false },
                 onToggleStandby = { enable ->
                     val intent = Intent(ctx, PortalLanService::class.java).apply {
@@ -663,6 +724,7 @@ private fun PortalLanApp(dark: Boolean, onToggleTheme: () -> Unit) {
                             DeviceListCard(
                                 dev = dev,
                                 p = p,
+                                speedLimit = speedLimits[dev.deviceId],
                                 onSendFile = {
                                     pickTarget.value = dev.deviceId
                                     filePicker.launch(arrayOf("*/*"))
@@ -1363,6 +1425,7 @@ private fun EmptyDevicesCard(p: PortalPalette, onScan: () -> Unit) {
 private fun DeviceListCard(
     dev: FfiDeviceInfo,
     p: PortalPalette,
+    speedLimit: FfiSpeedLimit?,
     onSendFile: () -> Unit,
     onSendClipboard: () -> Unit,
     onToggleAgent: () -> Unit,
@@ -1436,6 +1499,13 @@ private fun DeviceListCard(
                 "${dev.shortFingerprint} · ${stringResource(if (dev.online) R.string.online else R.string.offline)}",
                 style = monoStyle(10.5f, if (dev.online) p.ledOnline else p.inkTertiary)
             )
+            if (dev.online && speedLimit != null &&
+                (speedLimit.effectiveBps != null || speedLimit.source.equals("auto", ignoreCase = true))
+            ) {
+                Box(modifier = Modifier.padding(top = 1.dp)) {
+                    SpeedLimitBadge(limit = speedLimit, p = p)
+                }
+            }
         }
 
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -1579,6 +1649,8 @@ private fun SettingsScreen(
     space: FfiSpaceSummary?,
     standbyOn: Boolean,
     mcpRunning: Boolean,
+    speedSetting: SpeedLimitSetting,
+    onApplySpeedLimit: (String, Long) -> Unit,
     onBack: () -> Unit,
     onToggleStandby: (Boolean) -> Unit,
     onToggleMcp: (Boolean) -> Unit,
@@ -1694,6 +1766,17 @@ private fun SettingsScreen(
                 }
             }
 
+            item { SectionLabel(stringResource(R.string.section_speed), p) }
+            item {
+                SettingsGroup(p) {
+                    SpeedLimitSelectorCard(
+                        p = p,
+                        setting = speedSetting,
+                        onApply = onApplySpeedLimit,
+                    )
+                }
+            }
+
             item { SectionLabel(stringResource(R.string.section_mcp), p) }
             item {
                 SettingsGroup(p) {
@@ -1776,6 +1859,202 @@ private fun SettingsScreen(
             }
 
             item { Spacer(Modifier.navigationBarsPadding()) }
+        }
+    }
+}
+
+@Composable
+private fun SpeedLimitBadge(limit: FfiSpeedLimit, p: PortalPalette) {
+    val source = limit.source.lowercase(Locale.ROOT)
+    val rate = limit.effectiveBps?.toLong()?.let { formatSpeedRate(it) }
+    val text = when (source) {
+        "peer" -> rate?.let { stringResource(R.string.device_speed_cap_peer, it) }
+        "local" -> rate?.let { stringResource(R.string.device_speed_cap_local, it) }
+        "both" -> rate?.let { stringResource(R.string.device_speed_cap_both, it) }
+        "auto" -> if (rate != null) {
+            stringResource(R.string.device_speed_cap_auto_val, rate)
+        } else {
+            stringResource(R.string.device_speed_cap_auto)
+        }
+        else -> null
+    } ?: return
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(4.dp))
+            .background(p.tint)
+            .padding(horizontal = 4.dp, vertical = 1.dp)
+    ) {
+        Text(
+            text,
+            style = monoStyle(9.5f, p.inkSecondary, FontWeight.Medium),
+            maxLines = 1
+        )
+    }
+}
+
+private fun formatSpeedRate(bps: Long): String {
+    val mb = (bps.toDouble() / 1_000_000.0).roundToLong().coerceAtLeast(1L)
+    return "$mb MB/s"
+}
+
+@Composable
+private fun SpeedLimitSelectorCard(
+    p: PortalPalette,
+    setting: SpeedLimitSetting,
+    onApply: (String, Long) -> Unit,
+) {
+    var customOpen by remember { mutableStateOf(setting.kind == AppSpeedLimitPrefs.KIND_CUSTOM) }
+    var customInput by remember {
+        mutableStateOf((setting.customBps / 1_000_000L).coerceIn(1L, 1000L).toString())
+    }
+    var customError by remember { mutableStateOf(false) }
+    val options = listOf(
+        AppSpeedLimitPrefs.KIND_UNLIMITED to R.string.speed_mode_unlimited,
+        AppSpeedLimitPrefs.KIND_AUTO to R.string.speed_mode_auto,
+        AppSpeedLimitPrefs.KIND_BALANCED to R.string.speed_mode_balanced,
+        AppSpeedLimitPrefs.KIND_GENTLE to R.string.speed_mode_gentle,
+        AppSpeedLimitPrefs.KIND_CUSTOM to R.string.speed_mode_custom,
+    )
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                stringResource(R.string.speed_limit_title),
+                color = p.inkPrimary,
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.Medium
+            )
+            Text(
+                stringResource(R.string.speed_limit_hint),
+                color = p.inkSecondary,
+                fontSize = 11.5.sp
+            )
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            options.forEach { (key, labelRes) ->
+                val active = if (key == AppSpeedLimitPrefs.KIND_CUSTOM) {
+                    customOpen || setting.kind == key
+                } else {
+                    !customOpen && setting.kind == key
+                }
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(32.dp)
+                        .clip(RoundedCornerShape(7.dp))
+                        .background(if (active) p.accent else p.canvas)
+                        .border(1.dp, if (active) p.accent else p.border, RoundedCornerShape(7.dp))
+                        .clickable {
+                            if (key == AppSpeedLimitPrefs.KIND_CUSTOM) {
+                                customOpen = true
+                                customError = false
+                            } else {
+                                customOpen = false
+                                customError = false
+                                onApply(key, setting.customBps)
+                            }
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        stringResource(labelRes),
+                        color = if (active) p.accentInk else p.inkSecondary,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 2.dp)
+                    )
+                }
+            }
+        }
+        if (customOpen || setting.kind == AppSpeedLimitPrefs.KIND_CUSTOM) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                BasicTextField(
+                    value = customInput,
+                    onValueChange = { raw ->
+                        if (raw.length <= 4 && raw.all { it.isDigit() }) {
+                            customInput = raw
+                            customError = false
+                        }
+                    },
+                    textStyle = monoStyle(12f, p.inkPrimary),
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    cursorBrush = SolidColor(p.inkPrimary),
+                    modifier = Modifier
+                        .width(76.dp)
+                        .height(32.dp)
+                ) { inner ->
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .clip(RoundedCornerShape(7.dp))
+                            .background(p.canvas)
+                            .border(
+                                1.dp,
+                                if (customError) p.ledError else p.border,
+                                RoundedCornerShape(7.dp)
+                            )
+                            .padding(horizontal = 8.dp),
+                        contentAlignment = Alignment.CenterStart
+                    ) {
+                        if (customInput.isEmpty()) {
+                            Text("10", style = monoStyle(12f, p.inkTertiary))
+                        }
+                        inner()
+                    }
+                }
+                Text("MB/s", style = monoStyle(10.5f, p.inkTertiary))
+                Spacer(Modifier.weight(1f))
+                Box(
+                    modifier = Modifier
+                        .height(32.dp)
+                        .clip(RoundedCornerShape(7.dp))
+                        .background(p.accent)
+                        .clickable {
+                            val mb = customInput.trim().toLongOrNull()
+                            if (mb == null || mb < AppSpeedLimitPrefs.MIN_CUSTOM_MB ||
+                                mb > AppSpeedLimitPrefs.MAX_CUSTOM_MB
+                            ) {
+                                customError = true
+                            } else {
+                                customError = false
+                                customInput = mb.toString()
+                                onApply(
+                                    AppSpeedLimitPrefs.KIND_CUSTOM,
+                                    mb * 1_000_000L
+                                )
+                            }
+                        }
+                        .padding(horizontal = 12.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        stringResource(R.string.speed_custom_apply),
+                        color = p.accentInk,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+            }
+            if (customError) {
+                Text(
+                    stringResource(R.string.speed_custom_invalid),
+                    style = monoStyle(10f, p.ledError)
+                )
+            }
         }
     }
 }

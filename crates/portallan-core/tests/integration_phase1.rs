@@ -303,17 +303,20 @@ async fn resume_after_mid_transfer_drop_with_exact_blake3() {
     let ticket = node_b.create_qr_pairing(Some(vec![addr_b.ip()]), 60).await.unwrap();
     node_a.pair_via_qr(&ticket.uri).await.unwrap();
 
-    // 3.2 MiB synthetic data (> 3 full 1 MiB chunks).
-    let payload: Vec<u8> = (0..(3 * 1024 * 1024 + 200_000))
+    // 8 MiB + 123 synthetic data (> 8 full 1 MiB chunks).
+    let payload: Vec<u8> = (0..(8 * 1024 * 1024 + 123))
         .map(|i| (i * 31 % 251) as u8)
         .collect();
     let expected_digest = blake3_digest(&payload);
 
     let tripped = Arc::new(AtomicBool::new(false));
     let tripped_hook = tripped.clone();
-    // Fault hook aborts inside chunk 2 (chunks 0 and 1 already committed and flushed!).
+    // Fault hook aborts inside chunk 5. With the sliding window, reaching chunk 5 requires
+    // chunk 0 and chunk 1 to already be ACKed/committed (chunks 0..3 fill the 4-chunk window;
+    // chunk 4 is read after ACK 0, chunk 5 after ACK 1), so resume deterministically skips
+    // at least 2 MiB regardless of task scheduling.
     let hook = Arc::new(move |_fid: u32, chunk_idx: u32, _off: u32| -> bool {
-        if chunk_idx == 2 {
+        if chunk_idx == 5 {
             tripped_hook.store(true, Ordering::SeqCst);
             return false;
         }
@@ -337,7 +340,6 @@ async fn resume_after_mid_transfer_drop_with_exact_blake3() {
 
     // Force disconnect so receiver aborts active sink with keep_for_resume = true.
     node_a.disconnect_peer(&node_b.device_id_hex()).await;
-    tokio::time::sleep(Duration::from_millis(120)).await;
 
     // Staging `.part` + `.resume` must exist inside `.portallan-tmp/` under hashed stem.
     let tmp = dir_b.path().join(".portallan-tmp");
@@ -345,7 +347,9 @@ async fn resume_after_mid_transfer_drop_with_exact_blake3() {
     assert!(tmp.join(format!("{stem}.part")).exists());
     assert!(tmp.join(format!("{stem}.resume")).exists());
 
-    // Reconnect via Noise_IK and resume the same batch/file.
+    // Reconnect immediately (no fixed sleep): install_session must serialize the previous
+    // session's abort(true) + sync_pending_idx + ActiveStemGuard release before the new
+    // session may open the same staging stem.
     node_a.connect_paired(&node_b.device_id_hex(), Some(addr_b)).await.unwrap();
     let second = node_a
         .send_batch(
@@ -1564,12 +1568,16 @@ async fn regression_resume_progress_send_history_and_total_overflow() {
     assert!(matches!(ovf, Err(CoreError::InvalidArgument(_))));
 
     // 2. Resumed progress_cb starts at already_written_bytes and reaches full total_len; send history recorded.
-    let total_len = 2 * portallan_proto::CHUNK_SIZE + 100;
+    let total_len = 5 * portallan_proto::CHUNK_SIZE + 100;
     let payload: Vec<u8> = (0..total_len).map(|i| (i % 251) as u8).collect();
     let drop_once = Arc::new(AtomicBool::new(true));
     let drop_flag = drop_once.clone();
+    // Trigger the drop only on chunk 4: under the sliding window the sender can only read chunk 4
+    // after processing at least chunk 0's ChunkAck (i.e. chunk 0 is committed/ACKed), removing the
+    // old window=1 implicit premise. Committed chunk count is read deterministically from
+    // `.resume.idx` after abort(true) flushes it.
     let hook = Arc::new(move |_fid: u32, cidx: u32, soff: u32| -> bool {
-        !(cidx == 1 && soff == 0 && drop_flag.swap(false, Ordering::SeqCst))
+        !(cidx == 4 && soff == 0 && drop_flag.swap(false, Ordering::SeqCst))
     });
     let r1 = node_a
         .send_batch(
@@ -1585,7 +1593,39 @@ async fn regression_resume_progress_send_history_and_total_overflow() {
         .unwrap();
     assert!(matches!(r1.outcomes[0], FileSendOutcome::Cancelled { .. }));
     node_a.disconnect_peer(&node_b.device_id_hex()).await;
-    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    // Wait deterministically for the receiver session to finish abort(true) (prefix sync +
+    // `.resume.idx` flush + guard release) before reading the flushed index.
+    let tmp_b = dir_b.path().join(".portallan-tmp");
+    let stem = LocalFsReceiveStorage::staging_stem_for(&node_a.device_id_hex(), "prog-res", 1);
+    let idx_path = tmp_b.join(format!("{stem}.resume.idx"));
+    let wait_start = std::time::Instant::now();
+    let peer_a_id = node_a.device_id_hex();
+    while node_b.is_peer_online(&peer_a_id).await {
+        assert!(
+            wait_start.elapsed() < Duration::from_secs(3),
+            "timed out waiting for receiver session abort(true) to finish"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let idx_bytes = std::fs::read(&idx_path).expect("abort(true) must flush committed idx records");
+    assert_eq!(idx_bytes.len() % 44, 0);
+    let records = idx_bytes.len() / 44;
+    assert!(records >= 1, "chunk 0 must be committed/ACKed before dropping");
+    let mut committed_bytes = 0u64;
+    for i in 0..records {
+        let base = i * 44;
+        let chunk_len = u32::from_le_bytes([
+            idx_bytes[base + 4],
+            idx_bytes[base + 5],
+            idx_bytes[base + 6],
+            idx_bytes[base + 7],
+        ]) as u64;
+        committed_bytes = committed_bytes.saturating_add(chunk_len);
+    }
+    assert!(committed_bytes >= portallan_proto::CHUNK_SIZE as u64);
+    assert!(committed_bytes < total_len as u64);
+
     node_a.connect_paired(&node_b.device_id_hex(), Some(addr_b)).await.unwrap();
 
     let first_cb = Arc::new(AtomicU64::new(u64::MAX));
@@ -1609,7 +1649,7 @@ async fn regression_resume_progress_send_history_and_total_overflow() {
         )
         .await
         .unwrap();
-    assert_eq!(first_cb.load(Ordering::SeqCst), portallan_proto::CHUNK_SIZE as u64);
+    assert_eq!(first_cb.load(Ordering::SeqCst), committed_bytes);
     assert_eq!(max_cb.load(Ordering::SeqCst), total_len as u64);
     assert!(matches!(r2.outcomes[0], FileSendOutcome::Completed { .. }));
 
@@ -1856,4 +1896,259 @@ async fn regression_superseded_exit_resume_bitmap_fallback_and_error_mapping() {
     release.notify_waiters();
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(aborted.load(Ordering::SeqCst), "superseded session must abort sink without waiting for another peer frame");
+}
+
+#[tokio::test]
+async fn p0_sliding_window_pipelines_chunks_and_handles_out_of_order_acks() {
+    use portallan_core::storage::{ReceiveStorage, VolumeSpaceLedger};
+    use portallan_core::transfer::session::ActiveSession;
+    use portallan_crypto::DeviceIdentity;
+    use portallan_proto::message::{ChunkAckMsg, FileDoneMsg};
+    use tokio::net::{TcpListener, TcpStream};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (client_res, server_res) = tokio::join!(TcpStream::connect(addr), listener.accept());
+    let (client_stream, server_stream) = (client_res.unwrap(), server_res.unwrap().0);
+    let a_id = DeviceIdentity::generate().unwrap();
+    let b_id = DeviceIdentity::generate().unwrap();
+    let mut hs_a = NoiseHandshake::new_ik_initiator(&a_id, b_id.static_pk()).unwrap();
+    let mut hs_b = NoiseHandshake::new_ik_responder(&b_id).unwrap();
+    let m1 = hs_a.write_message(&[]).unwrap();
+    hs_b.read_message(&m1).unwrap();
+    let m2 = hs_b.write_message(&[]).unwrap();
+    hs_a.read_message(&m2).unwrap();
+    let (ta, _, _) = hs_a.into_transport().unwrap();
+    let (tb, _, _) = hs_b.into_transport().unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let storage = LocalFsReceiveStorage::new(dir.path().to_path_buf()).unwrap();
+    let storage: Arc<std::sync::RwLock<Arc<dyn ReceiveStorage>>> =
+        Arc::new(std::sync::RwLock::new(Arc::new(storage)));
+    let db = StateDb::open_in_memory().unwrap();
+    let (events, _) = tokio::sync::broadcast::channel(16);
+    let session = ActiveSession::spawn(
+        "raw-peer".into(),
+        client_stream,
+        ta,
+        storage,
+        VolumeSpaceLedger::new(),
+        db,
+        events,
+    );
+
+    let chunk_count = 4usize;
+    let payload = vec![0x5Au8; chunk_count * portallan_proto::CHUNK_SIZE];
+    let item = SendItem::from_bytes(1, "window.bin".into(), payload);
+    let sender = {
+        let session = session.clone();
+        tokio::spawn(async move {
+            session
+                .send_batch(
+                    "win-batch".into(),
+                    vec![item],
+                    ReceiveDestination::Default,
+                    TransferSource::User,
+                    None,
+                    None,
+                )
+                .await
+        })
+    };
+
+    let (mut rh, mut wh) = server_stream.into_split();
+    let mut tr = tb;
+    async fn send_frame(
+        wh: &mut tokio::net::tcp::OwnedWriteHalf,
+        tr: &mut portallan_crypto::noise::NoiseTransport,
+        f: Frame,
+    ) {
+        let ct = tr.encrypt(&f.encode().unwrap()).unwrap();
+        write_raw_record(wh, &ct).await.unwrap();
+    }
+    async fn recv_frame(
+        rh: &mut tokio::net::tcp::OwnedReadHalf,
+        tr: &mut portallan_crypto::noise::NoiseTransport,
+    ) -> Frame {
+        let ct = read_raw_record(rh).await.unwrap();
+        Frame::decode(&tr.decrypt(&ct).unwrap()).unwrap()
+    }
+
+    // TransferOffer -> accept.
+    let offer = tokio::time::timeout(Duration::from_secs(2), recv_frame(&mut rh, &mut tr))
+        .await
+        .unwrap();
+    assert_eq!(offer.frame_type, FrameType::TransferOffer);
+    let offer_msg: TransferOfferMsg = decode_cbor(&offer.payload).unwrap();
+    let ans = TransferAnswerMsg { batch_id: offer_msg.batch_id, accepted: true, reject_reason: None };
+    send_frame(
+        &mut wh,
+        &mut tr,
+        Frame::new(FrameType::TransferAnswer, 0, encode_cbor(&ans).unwrap()),
+    )
+    .await;
+
+    // FileOpen -> AcceptNew.
+    let open = tokio::time::timeout(Duration::from_secs(2), recv_frame(&mut rh, &mut tr))
+        .await
+        .unwrap();
+    assert_eq!(open.frame_type, FrameType::FileOpen);
+    send_frame(
+        &mut wh,
+        &mut tr,
+        Frame::new(
+            FrameType::FileAccept,
+            open.stream_id,
+            encode_cbor(&FileAcceptMsg::AcceptNew).unwrap(),
+        ),
+    )
+    .await;
+
+    // Without sending any ChunkAck yet, the sender must pipeline the full window (4 chunks) and
+    // then stop. Stop-and-wait would only ever deliver 1 ChunkDone here.
+    let mut chunk_done = 0usize;
+    while chunk_done < chunk_count {
+        let f = tokio::time::timeout(Duration::from_secs(3), recv_frame(&mut rh, &mut tr))
+            .await
+            .expect("sender should pipeline all window chunks without waiting for acks");
+        if f.frame_type == FrameType::ChunkDone {
+            chunk_done += 1;
+        }
+    }
+    assert_eq!(chunk_done, chunk_count);
+
+    // StreamEof must NOT be sent while any chunk is still unacknowledged.
+    let early = tokio::time::timeout(Duration::from_millis(150), recv_frame(&mut rh, &mut tr)).await;
+    assert!(
+        early.is_err(),
+        "sender must wait for all ChunkAcks before sending StreamEof"
+    );
+
+    // Ack out of order with a reduced credit; sender must handle by chunk_idx, not FIFO.
+    for idx in [2u32, 3, 0, 1] {
+        let ack = ChunkAckMsg { chunk_idx: idx, ok: true, window_credit: 2 };
+        send_frame(
+            &mut wh,
+            &mut tr,
+            Frame::new(FrameType::ChunkAck, open.stream_id, encode_cbor(&ack).unwrap()),
+        )
+        .await;
+    }
+    let eof = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let f = recv_frame(&mut rh, &mut tr).await;
+            if f.frame_type == FrameType::StreamEof {
+                return f;
+            }
+        }
+    })
+    .await
+    .expect("sender should finish after all out-of-order acks");
+    assert_eq!(eof.stream_id, open.stream_id);
+    let done = FileDoneMsg {
+        ok: true,
+        error: None,
+        final_name: Some("window.bin".into()),
+        bytes_received: (chunk_count * portallan_proto::CHUNK_SIZE) as u64,
+    };
+    send_frame(
+        &mut wh,
+        &mut tr,
+        Frame::new(FrameType::FileDone, open.stream_id, encode_cbor(&done).unwrap()),
+    )
+    .await;
+
+    let result = tokio::time::timeout(Duration::from_secs(3), sender)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(result.outcomes[0], FileSendOutcome::Completed { .. }));
+    session.mark_superseded_and_close().await;
+}
+
+#[tokio::test]
+async fn p0_live_dual_end_speed_limit_notifies_peer_and_caps_transfer() {
+    use portallan_core::transfer::rate::SpeedLimitSource;
+    use portallan_proto::message::{SpeedLimitMode, MIN_CUSTOM_SPEED_BPS};
+    use std::time::Instant;
+
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let node_a = make_node("A", dir_a.path().into(), Arc::new(RealSpaceProvider));
+    let node_b = make_node("B", dir_b.path().into(), Arc::new(RealSpaceProvider));
+    let addr_b = node_b.start().await.unwrap();
+    node_a.start().await.unwrap();
+    let ticket = node_b.create_qr_pairing(Some(vec![addr_b.ip()]), 60).await.unwrap();
+    node_a.pair_via_qr(&ticket.uri).await.unwrap();
+    let device_b = node_b.device_id_hex();
+
+    let mut ev_a = node_a.subscribe();
+    let mut ev_b = node_b.subscribe();
+    async fn expect_speed_event(
+        rx: &mut tokio::sync::broadcast::Receiver<NodeEvent>,
+        expected_bps: Option<u64>,
+        expected_source: SpeedLimitSource,
+    ) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let ev = tokio::time::timeout(remain, rx.recv())
+                .await
+                .expect("timed out waiting for EffectiveSpeedLimitChanged")
+                .unwrap();
+            if let NodeEvent::EffectiveSpeedLimitChanged {
+                effective_bps,
+                source,
+                ..
+            } = ev
+            {
+                if effective_bps == expected_bps && source == expected_source {
+                    return;
+                }
+            }
+        }
+    }
+
+    // Local limit applies immediately, and the peer learns via SpeedLimitUpdate.
+    node_a
+        .set_speed_limit_mode(SpeedLimitMode::Custom { bps: 123 })
+        .await;
+    assert_eq!(node_a.speed_limit_mode(), SpeedLimitMode::Custom { bps: MIN_CUSTOM_SPEED_BPS });
+    expect_speed_event(&mut ev_a, Some(MIN_CUSTOM_SPEED_BPS), SpeedLimitSource::Local).await;
+    expect_speed_event(&mut ev_b, Some(MIN_CUSTOM_SPEED_BPS), SpeedLimitSource::Peer).await;
+
+    // 2 MiB + 100 at 1 MiB/s with 512 KiB burst must take ~1.5 s (far slower than unlimited).
+    let payload = vec![0x3Cu8; 2 * portallan_proto::CHUNK_SIZE + 100];
+    let started = Instant::now();
+    let res = node_a
+        .send_batch(
+            &device_b,
+            "rate-batch".into(),
+            vec![SendItem::from_bytes(1, "rate.bin".into(), payload)],
+            ReceiveDestination::Default,
+            TransferSource::User,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(res.outcomes[0], FileSendOutcome::Completed { .. }),
+        "rate-limited transfer must still complete: {:?}",
+        res.outcomes[0]
+    );
+    assert!(
+        elapsed >= Duration::from_millis(900),
+        "expected ~1.5s paced transfer, got {elapsed:?}"
+    );
+
+    // Live update back to Unlimited notifies both ends without dropping the session.
+    node_a.set_speed_limit_mode(SpeedLimitMode::Unlimited).await;
+    expect_speed_event(&mut ev_a, None, SpeedLimitSource::Unlimited).await;
+    expect_speed_event(&mut ev_b, None, SpeedLimitSource::Unlimited).await;
+
+    node_a.shutdown().await;
+    node_b.shutdown().await;
 }

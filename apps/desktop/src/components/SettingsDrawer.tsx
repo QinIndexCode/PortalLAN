@@ -16,7 +16,7 @@ import {
   Smartphone,
 } from "lucide-react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import type { AuditLogView, LocalNodeStatus, UpdateInfo } from "../types";
+import type { AuditLogView, LocalNodeStatus, SpeedLimitMode, UpdateInfo } from "../types";
 import { formatBytes, formatClock } from "../lib/format";
 import { api } from "../lib/api";
 import { useI18n } from "../i18n";
@@ -45,7 +45,32 @@ export function SettingsDrawer({
   const [confirmClear, setConfirmClear] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateMsg, setUpdateMsg] = useState<string | null>(null);
+  const [customSpeedOpen, setCustomSpeedOpen] = useState(
+    status.speed_limit_mode.kind === "custom"
+  );
+  const [customMbInput, setCustomMbInput] = useState(
+    status.speed_limit_mode.kind === "custom"
+      ? String(Math.max(1, Math.round(status.speed_limit_mode.bps / 1_000_000)))
+      : "20"
+  );
   const [msg, setMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (status.speed_limit_mode.kind === "custom") {
+      setCustomSpeedOpen(true);
+      setCustomMbInput(String(Math.max(1, Math.round(status.speed_limit_mode.bps / 1_000_000))));
+    }
+  }, [status.speed_limit_mode]);
+
+  const applySpeedMode = async (mode: SpeedLimitMode, label: string) => {
+    try {
+      await api.setSpeedLimitMode(mode);
+      setMsg(t("settings.speedSaved", { label }));
+      onRefresh();
+    } catch (err) {
+      setMsg(t("settings.msgActionFailed", { err: String(err) }));
+    }
+  };
   const copiedTimerRef = useRef<number | null>(null);
   const confirmClearTimerRef = useRef<number | null>(null);
 
@@ -542,6 +567,95 @@ export function SettingsDrawer({
             >
               {t("settings.stealthModeAlwaysOn")}
             </span>
+          </div>
+          <div className="border-b border-[var(--border)] px-3.5 py-2.5 text-[12.5px]">
+            <div className="text-[var(--ink-primary)]">{t("settings.speedLimit")}</div>
+            <div className="text-[10.5px] text-[var(--ink-tertiary)]">
+              {t("settings.speedLimitHint")}
+            </div>
+            <div className="mt-2 grid grid-cols-5 gap-1">
+              {(
+                [
+                  { key: "unlimited", label: t("settings.speedUnlimited"), mode: { kind: "unlimited" } as SpeedLimitMode },
+                  { key: "auto", label: t("settings.speedAuto"), mode: { kind: "auto" } as SpeedLimitMode },
+                  { key: "balanced", label: t("settings.speedBalanced"), mode: { kind: "balanced" } as SpeedLimitMode },
+                  { key: "gentle", label: t("settings.speedGentle"), mode: { kind: "gentle" } as SpeedLimitMode },
+                ] as const
+              ).map((opt) => {
+                const active = !customSpeedOpen && status.speed_limit_mode.kind === opt.key;
+                return (
+                  <button
+                    key={opt.key}
+                    onClick={() => {
+                      setCustomSpeedOpen(false);
+                      applySpeedMode(opt.mode, opt.label);
+                    }}
+                    className="pl-press rounded-[7px] border px-1.5 py-1 text-[10.5px] font-medium"
+                    style={
+                      active
+                        ? {
+                            background: "var(--accent)",
+                            color: "var(--accent-ink)",
+                            borderColor: "var(--accent)",
+                          }
+                        : {
+                            background: "var(--bg-canvas)",
+                            color: "var(--ink-secondary)",
+                            borderColor: "var(--border)",
+                          }
+                    }
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+              <button
+                onClick={() => setCustomSpeedOpen(true)}
+                className="pl-press rounded-[7px] border px-1.5 py-1 text-[10.5px] font-medium"
+                style={
+                  customSpeedOpen || status.speed_limit_mode.kind === "custom"
+                    ? {
+                        background: "var(--accent)",
+                        color: "var(--accent-ink)",
+                        borderColor: "var(--accent)",
+                      }
+                    : {
+                        background: "var(--bg-canvas)",
+                        color: "var(--ink-secondary)",
+                        borderColor: "var(--border)",
+                      }
+                }
+              >
+                {t("settings.speedCustom")}
+              </button>
+            </div>
+            {customSpeedOpen && (
+              <div className="pl-panel-enter mt-2 flex items-center gap-1.5">
+                <input
+                  type="number"
+                  min={1}
+                  max={1000}
+                  step={1}
+                  value={customMbInput}
+                  onChange={(e) => setCustomMbInput(e.target.value)}
+                  className="mono w-24 rounded-[7px] border border-[var(--border)] bg-[var(--bg-canvas)] px-2 py-1 text-[11px] text-[var(--ink-primary)] outline-none focus:border-[var(--border-strong)]"
+                />
+                <span className="mono text-[10.5px] text-[var(--ink-tertiary)]">
+                  {t("settings.speedCustomUnit")}
+                </span>
+                <button
+                  onClick={() => {
+                    const mb = Math.max(1, Math.min(1000, Math.round(Number(customMbInput) || 1)));
+                    setCustomMbInput(String(mb));
+                    applySpeedMode({ kind: "custom", bps: mb * 1_000_000 }, `${mb} MB/s`);
+                  }}
+                  className="pl-press ml-auto rounded-[7px] px-2.5 py-1 text-[11px] font-medium"
+                  style={{ background: "var(--accent)", color: "var(--accent-ink)" }}
+                >
+                  {t("common.apply")}
+                </button>
+              </div>
+            )}
           </div>
           <div className="px-3.5 py-2.5">
             <button

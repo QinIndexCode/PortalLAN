@@ -18,6 +18,9 @@ pub const SLICES_PER_CHUNK: usize = CHUNK_SIZE / SLICE_SIZE;
 /// Maximum concurrent active file streams per session.
 pub const MAX_INFLIGHT_STREAMS: usize = 16;
 
+/// Maximum logical chunk window the receiver accepts ahead of `committed_frontier` (4 MiB).
+pub const MAX_INFLIGHT_CHUNK_WINDOW: u64 = 4 * CHUNK_SIZE as u64;
+
 /// Noise AEAD authentication tag size (Poly1305).
 pub const NOISE_TAG_LEN: usize = 16;
 
