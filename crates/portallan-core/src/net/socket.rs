@@ -7,13 +7,18 @@ use tokio::net::{TcpListener, TcpStream};
 
 const TCP_KEEPALIVE_IDLE: Duration = Duration::from_secs(20);
 const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
+/// Requested kernel socket send/receive buffer size (1 MiB; failures are ignored).
+const TCP_SOCKET_BUFFER_BYTES: usize = 1024 * 1024;
 
-/// Enables OS-level TCP keepalive on an active socket so dead/half-open links are detected quickly.
+/// Enables OS-level TCP keepalive and tunes socket buffers on active sockets (connect + accept).
 pub fn enable_tcp_keepalive(stream: &TcpStream) {
     let keepalive = TcpKeepalive::new()
         .with_time(TCP_KEEPALIVE_IDLE)
         .with_interval(TCP_KEEPALIVE_INTERVAL);
-    let _ = SockRef::from(stream).set_tcp_keepalive(&keepalive);
+    let sock = SockRef::from(stream);
+    let _ = sock.set_send_buffer_size(TCP_SOCKET_BUFFER_BYTES);
+    let _ = sock.set_recv_buffer_size(TCP_SOCKET_BUFFER_BYTES);
+    let _ = sock.set_tcp_keepalive(&keepalive);
 }
 
 /// Binds a raw TCP listener on `preferred_port` (or falls back through `41900..=41910`, then ephemeral `0`).

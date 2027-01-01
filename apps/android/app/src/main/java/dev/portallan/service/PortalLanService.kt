@@ -48,12 +48,19 @@ import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 data class IncomingSasPrompt(
     val sasCode: String,
     val peerLabel: String,
     val decision: CompletableDeferred<Boolean>,
     val expiresAtMillis: Long = System.currentTimeMillis() + 30_000L
+)
+
+data class PeerSpeedLimitNotice(
+    val id: Long,
+    val peerDeviceId: String,
+    val effectiveBps: Long?,
 )
 
 /**
@@ -82,6 +89,7 @@ class PortalLanService : Service() {
         private const val NOTIF_ID_SAS = 1002
         private val serviceLock = Any()
         private val nextNotifId = AtomicInteger(2000)
+        private val nextSpeedNoticeId = AtomicLong(1)
         private val mainHandler = Handler(Looper.getMainLooper())
         private const val WAKE_LOCK_TIMEOUT_MS = 10 * 60 * 1000L
         private const val WAKE_LOCK_RENEW_MS = 8 * 60 * 1000L
@@ -160,6 +168,9 @@ class PortalLanService : Service() {
 
         private val _outgoingSasPrompt = MutableStateFlow<IncomingSasPrompt?>(null)
         val outgoingSasPrompt: StateFlow<IncomingSasPrompt?> = _outgoingSasPrompt
+
+        private val _peerSpeedLimitNotice = MutableStateFlow<PeerSpeedLimitNotice?>(null)
+        val peerSpeedLimitNotice: StateFlow<PeerSpeedLimitNotice?> = _peerSpeedLimitNotice
 
         fun setStandbyState(enabled: Boolean) {
             synchronized(serviceLock) {
@@ -261,6 +272,18 @@ class PortalLanService : Service() {
                                         )
                                     }
                                 }
+                                "speed_limit_changed" -> {
+                                    // FFI mapping keeps the Rust Debug source string in secondaryText
+                                    // ("Peer"/"Local"/"Auto"/"Both"/"Unlimited"); normalize for UI checks.
+                                    val source = event.secondaryText.orEmpty().trim().lowercase(Locale.ROOT)
+                                    if (source == "peer") {
+                                        _peerSpeedLimitNotice.value = PeerSpeedLimitNotice(
+                                            id = nextSpeedNoticeId.getAndIncrement(),
+                                            peerDeviceId = event.peerDeviceId,
+                                            effectiveBps = event.primaryText.trim().toLongOrNull(),
+                                        )
+                                    }
+                                }
                                 "text_received" -> {
                                     val tooLarge = exceedsUtf8Limit(event.primaryText)
                                     if (event.asClipboard && !tooLarge) {
@@ -297,6 +320,8 @@ class PortalLanService : Service() {
                         spaceBridge = AndroidSpaceBridgeImpl(appCtx),
                         eventSink = sink
                     )
+                    val savedSpeed = AppSpeedLimitPrefs.load(appCtx)
+                    client.setSpeedLimitMode(savedSpeed.kind, savedSpeed.customBps.toULong())
                     client.setSasVerifier(object : SasConfirmCallback {
                         override fun confirmSas(sasCode: String, peerLabel: String): Boolean {
                             val prompt = IncomingSasPrompt(
@@ -334,6 +359,14 @@ class PortalLanService : Service() {
                     throw e
                 }
             }
+        }
+
+        /** Persists and applies the local speed preset to the running engine (call from an IO thread). */
+        fun applySpeedLimitMode(context: Context, kind: String, customBps: Long) {
+            val normalized = AppSpeedLimitPrefs.normalize(kind, customBps)
+            val client = ensureClient(context)
+            client.setSpeedLimitMode(normalized.kind, normalized.customBps.toULong())
+            AppSpeedLimitPrefs.save(context, normalized.kind, normalized.customBps)
         }
 
         fun probeDiscoveryWithMulticastLock(context: Context): UInt {

@@ -7,6 +7,7 @@ import type {
   ReceiveDestination,
   ReceivePolicy,
   SendBatchResponse,
+  SpeedLimitMode,
   TempShareInfo,
   ToastState,
   TransferRowView,
@@ -91,6 +92,9 @@ export const api = {
   pickAndShareLocalApk: () =>
     invoke<TempShareInfo | null>("pick_and_share_local_apk"),
   stopTempApkServer: () => invoke<void>("stop_temp_apk_server"),
+
+  setSpeedLimitMode: (mode: SpeedLimitMode) =>
+    invoke<SpeedLimitMode>("set_speed_limit_mode", { mode }),
 
   applyWindowTheme: (theme: "light" | "dark") =>
     invoke<boolean>("apply_window_theme", { theme }),

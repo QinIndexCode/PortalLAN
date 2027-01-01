@@ -157,4 +157,21 @@
     <string name="sheet_inbox_title">Send to %1$s · Agent Inbox</string>
     <string name="sheet_inbox_subtitle">[MCP] Write to isolated inbox for PC Agent</string>
     <string name="sheet_no_devices">No paired devices yet. Open PortalLAN to pair first.</string>
+    <string name="section_speed">Transfer Speed</string>
+    <string name="speed_limit_title">Speed Preset</string>
+    <string name="speed_limit_hint">Caps local send/receive speed; a peer may negotiate a lower limit</string>
+    <string name="speed_mode_unlimited">Full</string>
+    <string name="speed_mode_auto">Auto</string>
+    <string name="speed_mode_balanced">40 MB/s</string>
+    <string name="speed_mode_gentle">15 MB/s</string>
+    <string name="speed_mode_custom">Custom</string>
+    <string name="speed_custom_apply">Apply</string>
+    <string name="speed_custom_invalid">Enter a whole number from 1 to 1000</string>
+    <string name="device_speed_cap_local">≤%1$s · local</string>
+    <string name="device_speed_cap_peer">≤%1$s · peer</string>
+    <string name="device_speed_cap_both">≤%1$s</string>
+    <string name="device_speed_cap_auto">Auto</string>
+    <string name="device_speed_cap_auto_val">Auto · ≤%1$s</string>
+    <string name="toast_peer_speed_limit">%1$s set session speed limit to ≤%2$s</string>
+    <string name="toast_peer_speed_limit_unlimited">%1$s removed the session speed limit</string>
 </resources>

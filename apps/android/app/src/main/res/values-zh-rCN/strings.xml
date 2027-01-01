@@ -157,4 +157,21 @@
     <string name="sheet_inbox_title">发给 %1$s · Agent Inbox</string>
     <string name="sheet_inbox_subtitle">[MCP] 写入隔离收件箱供电脑 Agent 读取</string>
     <string name="sheet_no_devices">尚未配对设备，请先打开 PortalLAN 配对</string>
+    <string name="section_speed">传输速率</string>
+    <string name="speed_limit_title">速率档位</string>
+    <string name="speed_limit_hint">限制本机收发速度，对端可协商更低上限</string>
+    <string name="speed_mode_unlimited">全速</string>
+    <string name="speed_mode_auto">智能</string>
+    <string name="speed_mode_balanced">40 MB/s</string>
+    <string name="speed_mode_gentle">15 MB/s</string>
+    <string name="speed_mode_custom">自定义</string>
+    <string name="speed_custom_apply">应用</string>
+    <string name="speed_custom_invalid">请输入 1–1000 的整数</string>
+    <string name="device_speed_cap_local">≤%1$s · 本机</string>
+    <string name="device_speed_cap_peer">≤%1$s · 对端</string>
+    <string name="device_speed_cap_both">≤%1$s</string>
+    <string name="device_speed_cap_auto">智能</string>
+    <string name="device_speed_cap_auto_val">智能 · ≤%1$s</string>
+    <string name="toast_peer_speed_limit">%1$s 已将当前会话速率限制为 ≤%2$s</string>
+    <string name="toast_peer_speed_limit_unlimited">%1$s 已解除当前会话速率限制</string>
 </resources>

@@ -1,3 +1,4 @@
+pub mod rate;
 pub mod record_io;
 pub mod session;
 

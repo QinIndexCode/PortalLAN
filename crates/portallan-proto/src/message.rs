@@ -59,6 +59,90 @@ pub struct HelloMsg {
     /// Optional peer application version (e.g. "1.1.0") for cross-device mismatch hints.
     #[serde(default)]
     pub app_version: Option<String>,
+    /// Maximum receive rate this peer prefers (bytes/sec). `None` or `0` means unlimited.
+    /// Old peers omit this field and are treated as unlimited.
+    #[serde(default)]
+    pub max_rx_bps: Option<u64>,
+    /// Whether this peer understands `FrameType::SpeedLimitUpdate` (0x08).
+    /// Old peers omit this field, so updates are never sent to them.
+    #[serde(default)]
+    pub supports_speed_control: bool,
+}
+
+/// Custom speed limit floor (1 MiB/s).
+pub const MIN_CUSTOM_SPEED_BPS: u64 = 1024 * 1024;
+/// `Balanced` preset: 40 MB/s.
+pub const BALANCED_SPEED_BPS: u64 = 40_000_000;
+/// `Gentle` preset: 15 MB/s.
+pub const GENTLE_SPEED_BPS: u64 = 15_000_000;
+
+/// User-facing transfer rate preset. `Unlimited` and `Auto` impose no static hard cap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SpeedLimitMode {
+    Unlimited,
+    Auto,
+    Balanced,
+    Gentle,
+    Custom { bps: u64 },
+}
+
+impl Default for SpeedLimitMode {
+    fn default() -> Self {
+        Self::Unlimited
+    }
+}
+
+impl SpeedLimitMode {
+    pub fn normalized(self) -> Self {
+        match self {
+            Self::Custom { bps } => Self::Custom {
+                bps: bps.max(MIN_CUSTOM_SPEED_BPS),
+            },
+            other => other,
+        }
+    }
+
+    /// Static outgoing hard cap implied by this device's mode (`None` for Unlimited/Auto).
+    pub fn tx_limit_bps(self) -> Option<u64> {
+        match self.normalized() {
+            Self::Unlimited | Self::Auto => None,
+            Self::Balanced => Some(BALANCED_SPEED_BPS),
+            Self::Gentle => Some(GENTLE_SPEED_BPS),
+            Self::Custom { bps } => Some(bps),
+        }
+    }
+
+    /// Rate this device advertises to peers as `HelloMsg.max_rx_bps` (`None` = unlimited).
+    pub fn rx_limit_bps(self) -> Option<u64> {
+        self.tx_limit_bps()
+    }
+
+    pub fn is_auto(self) -> bool {
+        matches!(self, Self::Auto)
+    }
+}
+
+/// Scope of a live `SpeedLimitUpdate` message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpeedLimitScope {
+    #[default]
+    Session,
+    OneShotBatch,
+}
+
+/// Live speed-limit negotiation frame body (frame type `0x08`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpeedLimitUpdateMsg {
+    /// Sender's preferred max receive rate (`None` or `0` = unlimited).
+    #[serde(default)]
+    pub max_rx_bps: Option<u64>,
+    /// Sender's local outgoing cap for this session.
+    #[serde(default)]
+    pub max_tx_bps: Option<u64>,
+    #[serde(default)]
+    pub scope: SpeedLimitScope,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -246,4 +330,91 @@ pub fn bitmap_set(bitmap: &mut Vec<u8>, chunk_idx: u32) {
         bitmap.resize(byte + 1, 0);
     }
     bitmap[byte] |= 1 << bit;
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Serialize)]
+    struct LegacyHelloMsg {
+        proto_version: u8,
+        device_name: String,
+        device_kind: DeviceKind,
+        chunk_size: u32,
+        slice_size: u32,
+        max_inflight_streams: u16,
+        supports_resume: bool,
+        supports_dedup: bool,
+        supports_padding: bool,
+        listen_port: u16,
+    }
+
+    #[test]
+    fn hello_without_speed_fields_decodes_as_unlimited() {
+        let legacy = LegacyHelloMsg {
+            proto_version: 1,
+            device_name: "old-peer".into(),
+            device_kind: DeviceKind::Windows,
+            chunk_size: 1_048_576,
+            slice_size: 32_768,
+            max_inflight_streams: 16,
+            supports_resume: true,
+            supports_dedup: true,
+            supports_padding: false,
+            listen_port: 41_900,
+        };
+        let bytes = encode_cbor(&legacy).unwrap();
+        let decoded: HelloMsg = decode_cbor(&bytes).unwrap();
+        assert_eq!(decoded.max_rx_bps, None);
+        assert!(!decoded.supports_speed_control);
+        assert_eq!(decoded.device_name, "old-peer");
+    }
+
+    #[test]
+    fn hello_and_speed_update_roundtrip() {
+        let hello = HelloMsg {
+            proto_version: 1,
+            device_name: "new-peer".into(),
+            device_kind: DeviceKind::Android,
+            chunk_size: 1_048_576,
+            slice_size: 32_768,
+            max_inflight_streams: 16,
+            supports_resume: true,
+            supports_dedup: true,
+            supports_padding: true,
+            listen_port: 41_900,
+            app_version: Some("1.1.2".into()),
+            max_rx_bps: Some(GENTLE_SPEED_BPS),
+            supports_speed_control: true,
+        };
+        let round: HelloMsg = decode_cbor(&encode_cbor(&hello).unwrap()).unwrap();
+        assert_eq!(round, hello);
+
+        let upd = SpeedLimitUpdateMsg {
+            max_rx_bps: Some(BALANCED_SPEED_BPS),
+            max_tx_bps: None,
+            scope: SpeedLimitScope::OneShotBatch,
+        };
+        let round: SpeedLimitUpdateMsg = decode_cbor(&encode_cbor(&upd).unwrap()).unwrap();
+        assert_eq!(round, upd);
+    }
+
+    #[test]
+    fn speed_limit_mode_presets_and_custom_floor() {
+        assert_eq!(SpeedLimitMode::Unlimited.tx_limit_bps(), None);
+        assert_eq!(SpeedLimitMode::Auto.tx_limit_bps(), None);
+        assert_eq!(SpeedLimitMode::Balanced.tx_limit_bps(), Some(40_000_000));
+        assert_eq!(SpeedLimitMode::Gentle.tx_limit_bps(), Some(15_000_000));
+        assert_eq!(
+            SpeedLimitMode::Custom { bps: 123 }.normalized().tx_limit_bps(),
+            Some(MIN_CUSTOM_SPEED_BPS)
+        );
+        assert_eq!(
+            SpeedLimitMode::Custom { bps: 5_000_000 }.tx_limit_bps(),
+            Some(5_000_000)
+        );
+        let custom = SpeedLimitMode::Custom { bps: 3_000_000 };
+        let round: SpeedLimitMode = decode_cbor(&encode_cbor(&custom).unwrap()).unwrap();
+        assert_eq!(round, custom);
+    }
 }

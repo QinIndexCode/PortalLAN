@@ -2,6 +2,20 @@ export type DeviceKind = "windows" | "android" | "linux" | "mac_os" | "other";
 export type ReceivePolicy = "ask" | "auto" | "reject";
 export type ReceiveDestination = "default" | "agent_inbox";
 export type TransferSource = "user" | "mcp";
+export type SpeedLimitSource = "unlimited" | "local" | "peer" | "both" | "auto";
+export type SpeedLimitMode =
+  | { kind: "unlimited" }
+  | { kind: "auto" }
+  | { kind: "balanced" }
+  | { kind: "gentle" }
+  | { kind: "custom"; bps: number };
+
+export interface SpeedLimitChangedPayload {
+  peer_device_id: string;
+  peer_alias: string;
+  effective_bps: number | null;
+  source: SpeedLimitSource;
+}
 
 export interface LocalNodeStatus {
   device_id: string;
@@ -33,6 +47,7 @@ export interface LocalNodeStatus {
   app_version: string;
   proto_version: number;
   ignored_version?: string | null;
+  speed_limit_mode: SpeedLimitMode;
 }
 
 export interface PairedDeviceView {
@@ -48,6 +63,8 @@ export interface PairedDeviceView {
   agent_send_allowed: boolean;
   peer_app_version?: string | null;
   peer_proto_version?: number | null;
+  effective_speed_bps?: number | null;
+  speed_limit_source?: SpeedLimitSource;
 }
 
 export interface UpdateInfo {

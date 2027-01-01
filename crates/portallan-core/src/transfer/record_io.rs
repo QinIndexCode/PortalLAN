@@ -3,7 +3,7 @@ use portallan_crypto::noise::NoiseTransport;
 use portallan_proto::frame::{Frame, FrameType};
 use portallan_proto::{HandshakeMode, MAX_NOISE_RECORD_LEN, NOISE_TAG_LEN};
 use std::sync::Arc;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, Mutex};
@@ -13,10 +13,11 @@ fn decrypt_and_decode(
     ciphertext: &[u8],
 ) -> Result<Frame, CoreError> {
     let plain = transport.decrypt(ciphertext).map_err(CoreError::Crypto)?;
-    if plain.len() >= 2 && plain[1] == FrameType::Rekey as u8 {
+    let frame = Frame::decode(&plain).map_err(CoreError::Frame)?;
+    if frame.frame_type == FrameType::Rekey {
         transport.rekey_incoming();
     }
-    Frame::decode(&plain).map_err(CoreError::Frame)
+    Ok(frame)
 }
 
 /// Reads and decrypts a single framed record from `reader`, advancing incoming rekey state on `Rekey`.
@@ -76,7 +77,10 @@ pub async fn write_raw_record<W: AsyncWriteExt + Unpin>(
     Ok(())
 }
 
-pub async fn read_raw_record<R: AsyncReadExt + Unpin>(reader: &mut R) -> Result<Vec<u8>, CoreError> {
+pub async fn read_raw_record_into<R: AsyncReadExt + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+) -> Result<(), CoreError> {
     let mut len_buf = [0u8; 2];
     reader.read_exact(&mut len_buf).await?;
     let len = u16::from_be_bytes(len_buf) as usize;
@@ -85,8 +89,14 @@ pub async fn read_raw_record<R: AsyncReadExt + Unpin>(reader: &mut R) -> Result<
             "invalid Noise record length: {len}"
         )));
     }
-    let mut buf = vec![0u8; len];
-    reader.read_exact(&mut buf).await?;
+    buf.resize(len, 0);
+    reader.read_exact(buf).await?;
+    Ok(())
+}
+
+pub async fn read_raw_record<R: AsyncReadExt + Unpin>(reader: &mut R) -> Result<Vec<u8>, CoreError> {
+    let mut buf = Vec::new();
+    read_raw_record_into(reader, &mut buf).await?;
     Ok(buf)
 }
 
@@ -141,6 +151,7 @@ pub fn spawn_record_io(
     write_half: OwnedWriteHalf,
     transport: NoiseTransport,
 ) -> (SessionWriter, mpsc::Receiver<Result<Frame, CoreError>>) {
+    const IO_BUFFER_BYTES: usize = 256 * 1024;
     let transport = Arc::new(Mutex::new(transport));
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<Frame>(128);
     let (data_tx, mut data_rx) = mpsc::channel::<Frame>(256);
@@ -149,12 +160,13 @@ pub fn spawn_record_io(
     // Dedicated writer task: strictly serializes encrypt + optional rekey_outgoing + TCP write.
     let t_write = transport.clone();
     tokio::spawn(async move {
-        let mut w = write_half;
+        let mut w = BufWriter::with_capacity(IO_BUFFER_BYTES, write_half);
+        let mut frame_buf: Vec<u8> = Vec::with_capacity(MAX_NOISE_RECORD_LEN + 2);
         loop {
-            let frame_opt = tokio::select! {
+            let (frame_opt, from_ctrl) = tokio::select! {
                 biased;
-                c = ctrl_rx.recv() => c,
-                d = data_rx.recv() => d,
+                c = ctrl_rx.recv() => (c, true),
+                d = data_rx.recv() => (d, false),
             };
             let Some(frame) = frame_opt else {
                 break;
@@ -183,11 +195,10 @@ pub fn spawn_record_io(
                 let need_auto = !is_rekey && tr.should_rekey_outgoing();
                 (ct, need_auto)
             };
-            let len_prefix = (ciphertext.len() as u16).to_be_bytes();
-            if w.write_all(&len_prefix).await.is_err() || w.write_all(&ciphertext).await.is_err() {
-                break;
-            }
-            if ctrl_rx.is_empty() && data_rx.is_empty() && w.flush().await.is_err() {
+            frame_buf.clear();
+            frame_buf.extend_from_slice(&(ciphertext.len() as u16).to_be_bytes());
+            frame_buf.extend_from_slice(&ciphertext);
+            if w.write_all(&frame_buf).await.is_err() {
                 break;
             }
             if auto_rekey {
@@ -199,32 +210,37 @@ pub fn spawn_record_io(
                     tr.rekey_outgoing();
                     c
                 };
-                let lp = (rct.len() as u16).to_be_bytes();
-                if w.write_all(&lp).await.is_err()
-                    || w.write_all(&rct).await.is_err()
-                    || w.flush().await.is_err()
-                {
+                frame_buf.clear();
+                frame_buf.extend_from_slice(&(rct.len() as u16).to_be_bytes());
+                frame_buf.extend_from_slice(&rct);
+                if w.write_all(&frame_buf).await.is_err() {
+                    break;
+                }
+            }
+            // Flush on control frames, idle lanes, and every rekey; bulk data batches until
+            // the buffer fills or the lanes drain.
+            if from_ctrl || is_rekey || auto_rekey || (ctrl_rx.is_empty() && data_rx.is_empty()) {
+                if w.flush().await.is_err() {
                     break;
                 }
             }
         }
+        let _ = w.flush().await;
     });
 
     // Dedicated reader task: strictly serializes TCP read + decrypt + optional rekey_incoming.
     let t_read = transport;
     tokio::spawn(async move {
-        let mut r = read_half;
+        let mut r = BufReader::with_capacity(IO_BUFFER_BYTES, read_half);
+        let mut ct_buf: Vec<u8> = Vec::with_capacity(MAX_NOISE_RECORD_LEN);
         loop {
-            let ct = match read_raw_record(&mut r).await {
-                Ok(c) => c,
-                Err(e) => {
-                    let _ = incoming_tx.send(Err(e)).await;
-                    break;
-                }
-            };
+            if let Err(e) = read_raw_record_into(&mut r, &mut ct_buf).await {
+                let _ = incoming_tx.send(Err(e)).await;
+                break;
+            }
             let frame = {
                 let mut tr = t_read.lock().await;
-                match decrypt_and_decode(&mut tr, &ct) {
+                match decrypt_and_decode(&mut tr, &ct_buf) {
                     Ok(f) => f,
                     Err(e) => {
                         let _ = incoming_tx.send(Err(e)).await;

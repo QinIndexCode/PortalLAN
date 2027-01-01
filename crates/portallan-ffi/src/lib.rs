@@ -4,12 +4,13 @@ use portallan_core::storage::{
     db::{now_unix, ReceivePolicy, StateDb},
     LocalFsReceiveStorage, ReceiveStorage, SpaceProvider, StorageError, VolumeSpaceInfo,
 };
+use portallan_core::transfer::rate::SpeedLimitSource;
 use portallan_core::transfer::{FileSendOutcome, SendItem, SendSource};
 use portallan_core::{NodeConfig, NodeEvent, PortalNode};
 use portallan_crypto::identity::short_fingerprint_for_id;
 use portallan_crypto::{CryptoError, KeystoreVault, SecretVaultData};
 use portallan_mcp::{GuardPolicy, McpServer, McpServerHandle, McpState};
-use portallan_proto::message::{DeviceKind, ReceiveDestination, TransferSource};
+use portallan_proto::message::{DeviceKind, ReceiveDestination, SpeedLimitMode, TransferSource};
 use portallan_proto::ORPHAN_PART_TTL_SECS;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -99,6 +100,22 @@ pub struct FfiSendResult {
     pub failed_count: u32,
     pub cancelled_count: u32,
     pub message: String,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiSpeedLimitMode {
+    /// "unlimited" | "auto" | "balanced" | "gentle" | "custom"
+    pub kind: String,
+    /// Present only when `kind == "custom"` (already clamped to >= 1 MiB/s by the core).
+    pub custom_bps: Option<u64>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiSpeedLimit {
+    /// Effective negotiated send limit in bytes/sec (`None` = unlimited).
+    pub effective_bps: Option<u64>,
+    /// "unlimited" | "local" | "peer" | "both" | "auto"
+    pub source: String,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -261,6 +278,58 @@ fn parse_source(s: &str) -> TransferSource {
     } else {
         TransferSource::User
     }
+}
+
+fn parse_speed_limit_mode(mode_kind: &str, custom_bps: u64) -> Result<SpeedLimitMode, FfiError> {
+    match mode_kind.trim().to_ascii_lowercase().as_str() {
+        "unlimited" => Ok(SpeedLimitMode::Unlimited),
+        "auto" => Ok(SpeedLimitMode::Auto),
+        "balanced" => Ok(SpeedLimitMode::Balanced),
+        "gentle" => Ok(SpeedLimitMode::Gentle),
+        "custom" => Ok(SpeedLimitMode::Custom { bps: custom_bps }),
+        other => Err(FfiError::Core {
+            msg: format!(
+                "unsupported speed limit mode: '{other}' (expected unlimited|auto|balanced|gentle|custom)"
+            ),
+        }),
+    }
+}
+
+fn speed_mode_to_ffi(mode: SpeedLimitMode) -> FfiSpeedLimitMode {
+    let normalized = mode.normalized();
+    match normalized {
+        SpeedLimitMode::Unlimited => FfiSpeedLimitMode {
+            kind: "unlimited".into(),
+            custom_bps: None,
+        },
+        SpeedLimitMode::Auto => FfiSpeedLimitMode {
+            kind: "auto".into(),
+            custom_bps: None,
+        },
+        SpeedLimitMode::Balanced => FfiSpeedLimitMode {
+            kind: "balanced".into(),
+            custom_bps: None,
+        },
+        SpeedLimitMode::Gentle => FfiSpeedLimitMode {
+            kind: "gentle".into(),
+            custom_bps: None,
+        },
+        SpeedLimitMode::Custom { bps } => FfiSpeedLimitMode {
+            kind: "custom".into(),
+            custom_bps: Some(bps),
+        },
+    }
+}
+
+fn speed_source_to_str(source: SpeedLimitSource) -> String {
+    match source {
+        SpeedLimitSource::Unlimited => "unlimited",
+        SpeedLimitSource::Local => "local",
+        SpeedLimitSource::Peer => "peer",
+        SpeedLimitSource::Both => "both",
+        SpeedLimitSource::Auto => "auto",
+    }
+    .to_string()
 }
 
 fn kind_to_str(k: DeviceKind) -> String {
@@ -495,6 +564,22 @@ impl PortalLanClient {
                         source: "user".into(),
                         as_clipboard: false,
                     },
+                    NodeEvent::EffectiveSpeedLimitChanged {
+                        peer_device_id,
+                        effective_bps,
+                        source,
+                    } => FfiEvent {
+                        kind: "speed_limit_changed".into(),
+                        peer_device_id,
+                        primary_text: effective_bps
+                            .map(|bps| bps.to_string())
+                            .unwrap_or_default(),
+                        secondary_text: Some(format!("{source:?}")),
+                        bytes: 0,
+                        destination: "default".into(),
+                        source: "user".into(),
+                        as_clipboard: false,
+                    },
                 };
                 if let Some((ref fast_tx, ref file_tx)) = sink_lanes {
                     if ffi_ev.kind == "file_received" {
@@ -666,6 +751,31 @@ impl PortalLanClient {
             out.push(record_to_ffi(d, online));
         }
         Ok(out)
+    }
+
+    /// Applies one of the five speed presets to the local node and pushes live updates to peers.
+    pub fn set_speed_limit_mode(
+        &self,
+        mode_kind: String,
+        custom_bps: u64,
+    ) -> Result<FfiSpeedLimitMode, FfiError> {
+        let mode = parse_speed_limit_mode(&mode_kind, custom_bps)?;
+        self.rt.block_on(self.node.set_speed_limit_mode(mode));
+        Ok(speed_mode_to_ffi(self.node.speed_limit_mode()))
+    }
+
+    pub fn get_speed_limit_mode(&self) -> FfiSpeedLimitMode {
+        speed_mode_to_ffi(self.node.speed_limit_mode())
+    }
+
+    /// Returns the negotiated effective limit for an online paired peer (`None` if offline/unknown).
+    pub fn get_effective_speed_limit(&self, peer_device_id: String) -> Option<FfiSpeedLimit> {
+        self.rt
+            .block_on(self.node.effective_speed_limit(&peer_device_id))
+            .map(|(effective_bps, source)| FfiSpeedLimit {
+                effective_bps,
+                source: speed_source_to_str(source),
+            })
     }
 
     pub fn set_agent_send_allowed(&self, device_id: String, allowed: bool) -> Result<(), FfiError> {

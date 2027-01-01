@@ -10,7 +10,7 @@ use portallan_crypto::hash::{blake3_digest, StreamHasher};
 use portallan_crypto::identity::to_hex;
 use portallan_proto::message::{bitmap_get, bitmap_set, ReceiveDestination};
 use portallan_proto::sanitize::{is_reserved_agent_inbox_segment, is_within_root, truncate_utf16};
-use portallan_proto::{CHUNK_SIZE, MAX_SAFE_FILE_SIZE_BYTES};
+use portallan_proto::{CHUNK_SIZE, MAX_INFLIGHT_CHUNK_WINDOW, MAX_SAFE_FILE_SIZE_BYTES};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -18,8 +18,13 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 const NTFS_MAX_SEGMENT_UTF16: usize = 255;
-/// Maximum forward offset jump allowed above `committed_frontier` (caps sparse-file amplification).
-const MAX_INFLIGHT_CHUNK_WINDOW: u64 = 4 * CHUNK_SIZE as u64;
+/// Batch `.part`/`.resume.idx` `sync_data()` calls until ~8 MiB has been committed.
+const SYNC_BATCH_BYTES: u64 = 8 * CHUNK_SIZE as u64;
+/// Flush pending index records once this many chunks accumulated (also bounds zero-length chunks).
+const MAX_PENDING_IDX_RECORDS: usize = 64;
+/// Bound in-memory chunk hash states to 2x the receiver chunk window (prevents memory growth).
+const MAX_CHUNK_MEM_HASH_ENTRIES: usize = 2
+    * (MAX_INFLIGHT_CHUNK_WINDOW / CHUNK_SIZE as u64) as usize;
 /// Maximum disjoint byte intervals tracked per active sink (prevents O(N^2) Vec::splice DoS).
 const MAX_WRITTEN_INTERVALS: usize = 512;
 /// Fixed binary record size for `.resume.idx`: `[chunk_idx: u32 LE][chunk_len: u32 LE][blake3: 32B][tag4: 4B]`.
@@ -72,6 +77,82 @@ fn decode_resume_idx_record(rec: &[u8; RESUME_IDX_RECORD_LEN]) -> Option<(u32, u
     let mut digest = [0u8; 32];
     digest.copy_from_slice(&rec[8..40]);
     Some((chunk_idx, chunk_len, digest))
+}
+
+/// Writes buffered `.resume.idx` records after making all corresponding `.part` bytes durable.
+/// Invariant: data `sync_data()` always completes before any referencing index record is appended.
+fn sync_pending_idx(
+    file: &mut std::fs::File,
+    idx_file: &mut Option<std::fs::File>,
+    idx_path: &Path,
+    pending: &mut Vec<(u32, u32, [u8; 32])>,
+    bytes_since_sync: &mut u64,
+    idx_sync_dirty: &mut bool,
+) -> Result<(), StorageError> {
+    if pending.is_empty() && !*idx_sync_dirty {
+        *bytes_since_sync = 0;
+        return Ok(());
+    }
+    if !pending.is_empty() {
+        // Invariant: data must be durable before any referencing index record hits disk.
+        file.sync_data()?;
+        if idx_file.is_none() {
+            ensure_not_reparse_or_symlink(idx_path)?;
+            let f = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(idx_path)?;
+            *idx_file = Some(f);
+        }
+    }
+    let Some(idxf) = idx_file.as_mut() else {
+        return Err(StorageError::Io(std::io::Error::other(
+            "resume idx file open failed",
+        )));
+    };
+    let start_len = idxf.seek(SeekFrom::End(0))?;
+    let mut consumed_records = 0u64;
+    let mut failed: Option<std::io::Error> = None;
+    // Consume each record only after its complete write succeeds so a later retry cannot duplicate it.
+    while let Some(&(chunk_idx, chunk_len, digest)) = pending.first() {
+        let rec = encode_resume_idx_record(chunk_idx, chunk_len, &digest);
+        if let Err(e) = idxf.write_all(&rec) {
+            failed = Some(e);
+            break;
+        }
+        pending.remove(0);
+        *bytes_since_sync = bytes_since_sync.saturating_sub(chunk_len as u64);
+        consumed_records += 1;
+        *idx_sync_dirty = true;
+    }
+    if failed.is_none() {
+        if let Err(e) = idxf.sync_data() {
+            failed = Some(e);
+        } else {
+            *idx_sync_dirty = false;
+        }
+    }
+    if let Some(e) = failed {
+        // Roll back a torn/partial trailing record written before the failure; complete consumed
+        // records stay on disk (dirty if sync_data was not reached) and are already out of `pending`.
+        let rollback_to =
+            start_len.saturating_add(consumed_records * RESUME_IDX_RECORD_LEN as u64);
+        if idxf.set_len(rollback_to).is_ok() {
+            let _ = idxf.seek(SeekFrom::End(0));
+        }
+        return Err(StorageError::Io(e));
+    }
+    Ok(())
+}
+
+/// Per-chunk in-memory hash state used to avoid reading back sequentially-written chunks.
+enum ChunkMemHash {
+    Sequential {
+        hasher: StreamHasher,
+        next_offset: u32,
+    },
+    /// Slices were written out of order or overwritten; fall back to disk readback.
+    Fallback,
 }
 
 fn check_destination_isolation(
@@ -751,6 +832,10 @@ impl ReceiveStorage for LocalFsReceiveStorage {
             active_guard: Some(active_guard),
             dedup_index: self.dedup_index.clone(),
             rename_lock: self.rename_lock.clone(),
+            pending_idx_records: Vec::new(),
+            bytes_since_sync: 0,
+            idx_sync_dirty: false,
+            chunk_mem_hashes: HashMap::new(),
         }))
     }
 }
@@ -777,6 +862,11 @@ struct LocalFsFileSink {
     active_guard: Option<ActiveStemGuard>,
     dedup_index: Arc<Mutex<HashSet<(String, [u8; 32])>>>,
     rename_lock: Arc<Mutex<()>>,
+    pending_idx_records: Vec<(u32, u32, [u8; 32])>,
+    bytes_since_sync: u64,
+    /// Index bytes were appended but `idxf.sync_data()` has not yet succeeded.
+    idx_sync_dirty: bool,
+    chunk_mem_hashes: HashMap<u32, ChunkMemHash>,
 }
 
 #[async_trait]
@@ -862,6 +952,48 @@ impl FileSink for LocalFsFileSink {
         let extended = end_offset.saturating_sub(self.part_len);
         self.part_len = self.part_len.max(end_offset);
         self.reservation.mark_written(extended);
+
+        // Track a sequential in-memory BLAKE3 for this chunk so commit_chunk can skip disk readback.
+        // Never cache committed chunks, and bound the map to 2x the receiver chunk window.
+        if !bitmap_get(&self.meta.verified_chunks, chunk_idx) {
+            let track = self.chunk_mem_hashes.contains_key(&chunk_idx)
+                || self.chunk_mem_hashes.len() < MAX_CHUNK_MEM_HASH_ENTRIES;
+            if track {
+                use std::collections::hash_map::Entry;
+                match self.chunk_mem_hashes.entry(chunk_idx) {
+                    Entry::Vacant(v) => {
+                        if slice_offset == 0 {
+                            let mut hasher = StreamHasher::new();
+                            hasher.update(data);
+                            v.insert(ChunkMemHash::Sequential {
+                                hasher,
+                                next_offset: data.len() as u32,
+                            });
+                        } else {
+                            v.insert(ChunkMemHash::Fallback);
+                        }
+                    }
+                    Entry::Occupied(mut o) => {
+                        let state = o.get_mut();
+                        if let ChunkMemHash::Sequential {
+                            hasher,
+                            next_offset,
+                        } = state
+                        {
+                            if slice_offset == *next_offset
+                                && (slice_offset as usize).saturating_add(data.len())
+                                    <= CHUNK_SIZE
+                            {
+                                hasher.update(data);
+                                *next_offset = next_offset.saturating_add(data.len() as u32);
+                            } else {
+                                *state = ChunkMemHash::Fallback;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -915,6 +1047,16 @@ impl FileSink for LocalFsFileSink {
             ));
         }
 
+        // Prefer the sequential in-memory hash; fall back to disk readback on out-of-order slices.
+        let mem_hash = match self.chunk_mem_hashes.remove(&chunk_idx) {
+            Some(ChunkMemHash::Sequential {
+                hasher,
+                next_offset,
+            }) if next_offset == chunk_len => Some(hasher.finalize()),
+            _ if chunk_len == 0 => Some(StreamHasher::new().finalize()),
+            _ => None,
+        };
+
         let mut file = self
             .file
             .take()
@@ -922,45 +1064,68 @@ impl FileSink for LocalFsFileSink {
         let mut idx_file = self.idx_file.take();
         let idx_path = self.idx_path.clone();
         let expected_hash = *expected_digest;
+        let mut pending = std::mem::take(&mut self.pending_idx_records);
+        let mut bytes_since_sync = self.bytes_since_sync;
+        let mut idx_sync_dirty = self.idx_sync_dirty;
 
-        let (file_back, idx_back, res) = tokio::task::spawn_blocking(move || {
-            let r = (|| -> Result<[u8; 32], StorageError> {
-                file.flush()?;
-                file.seek(SeekFrom::Start(abs_offset))?;
-                let mut buf = vec![0u8; chunk_len as usize];
-                file.read_exact(&mut buf)?;
+        let (file_back, idx_back, pending_back, bytes_back, idx_dirty_back, res) =
+            tokio::task::spawn_blocking(move || {
+                let r = (|| -> Result<[u8; 32], StorageError> {
+                    let actual = match mem_hash {
+                        Some(hash) => {
+                            if hash != expected_hash {
+                                return Err(StorageError::ChunkHashMismatch(chunk_idx));
+                            }
+                            hash
+                        }
+                        None => {
+                            file.flush()?;
+                            file.seek(SeekFrom::Start(abs_offset))?;
+                            let mut buf = vec![0u8; chunk_len as usize];
+                            file.read_exact(&mut buf)?;
+                            let mut hasher = StreamHasher::new();
+                            hasher.update(&buf);
+                            let actual = hasher.finalize();
+                            if actual != expected_hash {
+                                return Err(StorageError::ChunkHashMismatch(chunk_idx));
+                            }
+                            actual
+                        }
+                    };
 
-                let mut hasher = StreamHasher::new();
-                hasher.update(&buf);
-                let actual = hasher.finalize();
-                if actual != expected_hash {
-                    return Err(StorageError::ChunkHashMismatch(chunk_idx));
-                }
-
-                // Ensure chunk bytes hit stable storage before appending to `.resume.idx`.
-                file.sync_data()?;
-
-                if idx_file.is_none() {
-                    ensure_not_reparse_or_symlink(&idx_path)?;
-                    let f = std::fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(&idx_path)?;
-                    idx_file = Some(f);
-                }
-                let rec = encode_resume_idx_record(chunk_idx, chunk_len, &actual);
-                if let Some(ref mut idxf) = idx_file {
-                    idxf.write_all(&rec)?;
-                    idxf.sync_data()?;
-                }
-                Ok(actual)
-            })();
-            (file, idx_file, r)
-        })
-        .await
-        .map_err(|e| StorageError::Io(std::io::Error::other(e)))?;
+                    pending.push((chunk_idx, chunk_len, actual));
+                    bytes_since_sync =
+                        bytes_since_sync.saturating_add(chunk_len as u64);
+                    if bytes_since_sync >= SYNC_BATCH_BYTES
+                        || pending.len() >= MAX_PENDING_IDX_RECORDS
+                    {
+                        sync_pending_idx(
+                            &mut file,
+                            &mut idx_file,
+                            &idx_path,
+                            &mut pending,
+                            &mut bytes_since_sync,
+                            &mut idx_sync_dirty,
+                        )?;
+                    }
+                    Ok(actual)
+                })();
+                (
+                    file,
+                    idx_file,
+                    pending,
+                    bytes_since_sync,
+                    idx_sync_dirty,
+                    r,
+                )
+            })
+            .await
+            .map_err(|e| StorageError::Io(std::io::Error::other(e)))?;
         self.file = Some(file_back);
         self.idx_file = idx_back;
+        self.pending_idx_records = pending_back;
+        self.bytes_since_sync = bytes_back;
+        self.idx_sync_dirty = idx_dirty_back;
         let actual = res?;
 
         if !bitmap_get(&self.meta.verified_chunks, chunk_idx) {
@@ -992,7 +1157,10 @@ impl FileSink for LocalFsFileSink {
             .file
             .take()
             .ok_or_else(|| StorageError::Io(std::io::Error::other("sink file handle closed")))?;
-        let idx_file = self.idx_file.take();
+        let mut idx_file = self.idx_file.take();
+        let mut pending_idx = std::mem::take(&mut self.pending_idx_records);
+        let mut bytes_since_sync = self.bytes_since_sync;
+        let mut idx_sync_dirty = self.idx_sync_dirty;
         let part_path = self.part_path.clone();
         let meta_path = self.meta_path.clone();
         let idx_path = self.idx_path.clone();
@@ -1009,6 +1177,15 @@ impl FileSink for LocalFsFileSink {
         let active_guard = self.active_guard.take();
 
         let result = tokio::task::spawn_blocking(move || -> Result<FinalizedFile, StorageError> {
+            // Flush buffered index records (data sync before index append) before verifying.
+            sync_pending_idx(
+                &mut file,
+                &mut idx_file,
+                &idx_path,
+                &mut pending_idx,
+                &mut bytes_since_sync,
+                &mut idx_sync_dirty,
+            )?;
             drop(idx_file);
             file.flush()?;
             if let Some(expected) = expected_total_size {
@@ -1049,6 +1226,8 @@ impl FileSink for LocalFsFileSink {
                 return Err(StorageError::FileHashMismatch);
             }
 
+            // Ensure verified bytes are durable on stable storage before atomic promotion.
+            file.sync_data()?;
             // Close file handle before move (required on Windows).
             drop(file);
 
@@ -1164,26 +1343,48 @@ impl FileSink for LocalFsFileSink {
 
     async fn abort(mut self: Box<Self>, keep_for_resume: bool) -> Result<(), StorageError> {
         let file = self.file.take();
-        let idx_file = self.idx_file.take();
+        let mut idx_file = self.idx_file.take();
+        let mut pending_idx = std::mem::take(&mut self.pending_idx_records);
+        let mut bytes_since_sync = self.bytes_since_sync;
+        let mut idx_sync_dirty = self.idx_sync_dirty;
         let part_path = self.part_path.clone();
         let meta_path = self.meta_path.clone();
         let idx_path = self.idx_path.clone();
         let active_guard = self.active_guard.take();
-        let _ = tokio::task::spawn_blocking(move || {
-            drop(idx_file);
-            if let Some(mut f) = file {
-                let _ = f.flush();
-                drop(f);
-            }
-            if !keep_for_resume {
+        let sync_res = tokio::task::spawn_blocking(move || -> Result<(), StorageError> {
+            if keep_for_resume {
+                let mut f = file.ok_or_else(|| {
+                    StorageError::Io(std::io::Error::other("sink file handle closed"))
+                })?;
+                sync_pending_idx(
+                    &mut f,
+                    &mut idx_file,
+                    &idx_path,
+                    &mut pending_idx,
+                    &mut bytes_since_sync,
+                    &mut idx_sync_dirty,
+                )?;
+                f.flush()?;
+                drop(idx_file);
+                Ok(())
+            } else {
+                drop(idx_file);
+                if let Some(mut f) = file {
+                    let _ = f.flush();
+                    drop(f);
+                }
                 remove_staging_files_if_safe(&part_path, &meta_path, &idx_path);
+                Ok(())
             }
         })
-        .await;
+        .await
+        .map_err(|e| StorageError::Io(std::io::Error::other(e)))?;
+        // Always release the staging guard + reservation, even when resume flushing failed.
         drop(active_guard);
         self.reservation.release();
-        Ok(())
+        sync_res
     }
+
 }
 
 /// Checks every existing path component beneath `base` to reject symlinks, junctions, and reparse points.
@@ -1501,5 +1702,164 @@ mod tests {
         let err = sink.write_slice(100_000, 0, b"X").await.unwrap_err();
         assert!(matches!(err, StorageError::PathRejected(_)));
         sink.abort(false).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn batched_sync_writes_idx_at_threshold_and_abort_and_falls_back_on_reorder() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = LocalFsReceiveStorage::new(dir.path().to_path_buf()).unwrap();
+        let ledger = crate::storage::VolumeSpaceLedger::new();
+        let info = crate::storage::VolumeSpaceInfo {
+            volume_key: "T:////".into(),
+            total_bytes: 10 * crate::storage::GIB,
+            available_bytes: 10 * crate::storage::GIB,
+            is_system_volume: false,
+        };
+        let total = 9 * CHUNK_SIZE as u64;
+        let r = ledger
+            .reserve(
+                &info,
+                &crate::storage::SpaceRequest {
+                    total_size: Some(total),
+                    already_written_bytes: 0,
+                    is_duplicate_skip: false,
+                },
+                0,
+            )
+            .unwrap();
+        let spec = FileOpenSpec {
+            batch_id: "batch-sync".into(),
+            file_id: 9,
+            safe_rel_path: PathBuf::from("sync.bin"),
+            total_size: Some(total),
+            destination: ReceiveDestination::Default,
+            dedup_hash: None,
+            resume_existing: false,
+        };
+        let mut sink = storage
+            .open_sink_for_peer("peer-sync", spec, r)
+            .await
+            .unwrap();
+        let stem = LocalFsReceiveStorage::staging_stem_for("peer-sync", "batch-sync", 9);
+        let idx_path = dir.path().join(".portallan-tmp").join(format!("{stem}.resume.idx"));
+        let full = vec![0xABu8; CHUNK_SIZE];
+        let full_hash = blake3_digest(&full);
+
+        // 7 commits (7 MiB) stay buffered: no per-chunk sync_data / idx writes yet.
+        for c in 0..7u32 {
+            sink.write_slice(c, 0, &full).await.unwrap();
+            sink.commit_chunk(c, CHUNK_SIZE as u32, &full_hash).await.unwrap();
+        }
+        assert!(
+            !idx_path.exists(),
+            "idx must stay buffered below the 8 MiB batch threshold"
+        );
+
+        // Out-of-order slices fall back to disk readback but still verify correctly.
+        let mut reordered = vec![0u8; CHUNK_SIZE];
+        for (i, b) in reordered.iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+        for (off, data) in [
+            (portallan_proto::SLICE_SIZE as u32, &reordered[portallan_proto::SLICE_SIZE..]),
+            (0u32, &reordered[..portallan_proto::SLICE_SIZE]),
+        ] {
+            sink.write_slice(7, off, data).await.unwrap();
+        }
+        sink.commit_chunk(7, CHUNK_SIZE as u32, &blake3_digest(&reordered))
+            .await
+            .unwrap();
+        // 8th commit hits SYNC_BATCH_BYTES and flushes all 8 index records.
+        sink.write_slice(8, 0, &full).await.unwrap();
+        sink.commit_chunk(8, CHUNK_SIZE as u32, &full_hash).await.unwrap();
+        assert_eq!(std::fs::metadata(&idx_path).unwrap().len(), 8 * RESUME_IDX_RECORD_LEN as u64);
+
+        // abort(keep_for_resume=true) flushes pending index records for a partially synced file.
+        let r2 = ledger
+            .reserve(
+                &info,
+                &crate::storage::SpaceRequest {
+                    total_size: Some(CHUNK_SIZE as u64),
+                    already_written_bytes: 0,
+                    is_duplicate_skip: false,
+                },
+                0,
+            )
+            .unwrap();
+        let spec2 = FileOpenSpec {
+            batch_id: "batch-abort".into(),
+            file_id: 10,
+            safe_rel_path: PathBuf::from("partial.bin"),
+            total_size: Some(CHUNK_SIZE as u64),
+            destination: ReceiveDestination::Default,
+            dedup_hash: None,
+            resume_existing: false,
+        };
+        let mut sink2 = storage
+            .open_sink_for_peer("peer-sync", spec2, r2)
+            .await
+            .unwrap();
+        sink2.write_slice(0, 0, &full).await.unwrap();
+        sink2.commit_chunk(0, CHUNK_SIZE as u32, &full_hash).await.unwrap();
+        let stem2 = LocalFsReceiveStorage::staging_stem_for("peer-sync", "batch-abort", 10);
+        let idx2 = dir.path().join(".portallan-tmp").join(format!("{stem2}.resume.idx"));
+        assert!(!idx2.exists());
+        sink2.abort(true).await.unwrap();
+        assert_eq!(std::fs::metadata(&idx2).unwrap().len(), RESUME_IDX_RECORD_LEN as u64);
+        sink.abort(false).await.unwrap();
+    }
+
+    #[test]
+    fn sync_pending_idx_failure_keeps_pending_and_retry_has_no_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let part_path = dir.path().join("x.part");
+        let idx_path = dir.path().join("x.resume.idx");
+        std::fs::write(&part_path, [0u8; 4096]).unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&part_path)
+            .unwrap();
+        let mut idx_file = None;
+        let mut pending = vec![
+            (0u32, 16u32, [3u8; 32]),
+            (1u32, 8u32, [4u8; 32]),
+        ];
+        let mut bytes_since_sync = 24u64;
+        let mut idx_sync_dirty = false;
+
+        // Force the initial idx open to fail (path is a directory): pending/bytes must stay intact.
+        std::fs::create_dir(&idx_path).unwrap();
+        assert!(sync_pending_idx(
+            &mut file,
+            &mut idx_file,
+            &idx_path,
+            &mut pending,
+            &mut bytes_since_sync,
+            &mut idx_sync_dirty,
+        )
+        .is_err());
+        assert_eq!(pending.len(), 2);
+        assert_eq!(bytes_since_sync, 24);
+        assert!(!idx_sync_dirty);
+        std::fs::remove_dir(&idx_path).unwrap();
+
+        // Retry succeeds and writes each record exactly once (no duplicate append).
+        sync_pending_idx(
+            &mut file,
+            &mut idx_file,
+            &idx_path,
+            &mut pending,
+            &mut bytes_since_sync,
+            &mut idx_sync_dirty,
+        )
+        .unwrap();
+        assert!(pending.is_empty());
+        assert_eq!(bytes_since_sync, 0);
+        assert!(!idx_sync_dirty);
+        assert_eq!(
+            std::fs::metadata(&idx_path).unwrap().len(),
+            2 * RESUME_IDX_RECORD_LEN as u64
+        );
     }
 }

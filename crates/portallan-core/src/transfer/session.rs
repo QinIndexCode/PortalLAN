@@ -1,3 +1,4 @@
+use super::rate::{SessionRateControl, SpeedLimitSource};
 use super::record_io::{spawn_record_io, SessionWriter};
 use super::{BatchSendResult, FileSendOutcome, SendItem, SendSource};
 use crate::error::CoreError;
@@ -15,17 +16,18 @@ use portallan_proto::frame::{
 use portallan_proto::message::{
     bitmap_get, decode_cbor, encode_cbor, CancelReason, ChunkAckMsg, DeviceKind, FileAcceptMsg,
     FileDoneMsg, FileOpenMsg, FileTransferError, HelloMsg, ReceiveDestination, RejectReason,
-    StreamCancelMsg, TextAckMsg, TextMsg, TransferAnswerMsg, TransferOfferMsg, TransferSource,
+    SpeedLimitMode, SpeedLimitScope, SpeedLimitUpdateMsg, StreamCancelMsg, TextAckMsg, TextMsg,
+    TransferAnswerMsg, TransferOfferMsg, TransferSource,
 };
 use portallan_proto::sanitize::{is_reserved_agent_inbox_segment, sanitize_relative_path};
 use portallan_proto::{
-    CHUNK_SIZE, MAX_FRAME_PAYLOAD_LEN, MAX_INFLIGHT_STREAMS, MAX_SAFE_FILE_SIZE_BYTES,
-    PROTO_VERSION, SLICE_SIZE, UNKNOWN_SIZE_RECHECK_INTERVAL_BYTES,
+    CHUNK_SIZE, MAX_FRAME_PAYLOAD_LEN, MAX_INFLIGHT_CHUNK_WINDOW, MAX_INFLIGHT_STREAMS,
+    MAX_SAFE_FILE_SIZE_BYTES, PROTO_VERSION, SLICE_SIZE, UNKNOWN_SIZE_RECHECK_INTERVAL_BYTES,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::net::TcpStream;
@@ -42,6 +44,16 @@ const CANCELLED_STREAM_CAP: usize = 1024;
 const MAX_CONCURRENT_FINALIZES: usize = 4;
 const MAX_CONTROL_DETAIL_CHARS: usize = 512;
 const ACCEPTED_BATCHES_CAP: usize = 256;
+/// Sliding sender window cap; matches receiver `MAX_INFLIGHT_CHUNK_WINDOW / CHUNK_SIZE`.
+const MAX_SEND_CHUNK_WINDOW: usize = (MAX_INFLIGHT_CHUNK_WINDOW / CHUNK_SIZE as u64) as usize;
+const PROGRESS_MIN_INTERVAL: Duration = Duration::from_millis(80);
+const PROGRESS_MIN_BYTES: u64 = 256 * 1024;
+/// Auto mode probes transport RTT via Ping/Pong every ~1s while a transfer is active.
+const AUTO_RTT_PROBE_INTERVAL: Duration = Duration::from_secs(1);
+/// Activity window after which idle sessions stop sending Auto RTT probes.
+const AUTO_RTT_ACTIVE_WINDOW: Duration = Duration::from_secs(3);
+/// Drop an unanswered RTT probe after this timeout so probing can resume.
+const AUTO_RTT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct AcceptedBatches {
     set: HashSet<String>,
@@ -116,7 +128,13 @@ fn is_disk_full_io_error(err: &std::io::Error) -> bool {
     }
 }
 
-fn build_hello_msg(device_name: &str, device_kind: DeviceKind, listen_port: u16) -> HelloMsg {
+fn build_hello_msg(
+    device_name: &str,
+    device_kind: DeviceKind,
+    listen_port: u16,
+    speed_mode: SpeedLimitMode,
+) -> HelloMsg {
+    let mode = speed_mode.normalized();
     HelloMsg {
         proto_version: PROTO_VERSION,
         device_name: device_name.to_string(),
@@ -129,6 +147,8 @@ fn build_hello_msg(device_name: &str, device_kind: DeviceKind, listen_port: u16)
         supports_padding: true,
         listen_port,
         app_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+        max_rx_bps: mode.rx_limit_bps(),
+        supports_speed_control: true,
     }
 }
 
@@ -172,6 +192,11 @@ pub enum NodeEvent {
     RekeyCompleted {
         peer_device_id: String,
     },
+    EffectiveSpeedLimitChanged {
+        peer_device_id: String,
+        effective_bps: Option<u64>,
+        source: SpeedLimitSource,
+    },
 }
 
 enum OutboundStreamEvent {
@@ -214,6 +239,14 @@ pub struct ActiveSession {
     peer_app_version: Arc<std::sync::RwLock<Option<String>>>,
     peer_proto_version: Arc<std::sync::RwLock<Option<u8>>>,
     hello_sent: Arc<AtomicBool>,
+    speed_mode: Arc<RwLock<SpeedLimitMode>>,
+    rate: Arc<SessionRateControl>,
+    peer_supports_speed: Arc<AtomicBool>,
+    events: broadcast::Sender<NodeEvent>,
+    activated: Arc<AtomicBool>,
+    activation_notify: Arc<Notify>,
+    terminated: Arc<AtomicBool>,
+    terminated_notify: Arc<Notify>,
 }
 
 impl ActiveSession {
@@ -226,6 +259,32 @@ impl ActiveSession {
         db: StateDb,
         events: broadcast::Sender<NodeEvent>,
     ) -> Arc<Self> {
+        let session = Self::spawn_with_initial_frame(
+            peer_device_id,
+            stream,
+            transport,
+            storage,
+            ledger,
+            db,
+            events,
+            None,
+            Arc::new(RwLock::new(SpeedLimitMode::Unlimited)),
+        );
+        session.activate();
+        session
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_with_speed(
+        peer_device_id: String,
+        stream: TcpStream,
+        transport: NoiseTransport,
+        storage: Arc<std::sync::RwLock<Arc<dyn ReceiveStorage>>>,
+        ledger: VolumeSpaceLedger,
+        db: StateDb,
+        events: broadcast::Sender<NodeEvent>,
+        speed_mode: Arc<RwLock<SpeedLimitMode>>,
+    ) -> Arc<Self> {
         Self::spawn_with_initial_frame(
             peer_device_id,
             stream,
@@ -235,6 +294,7 @@ impl ActiveSession {
             db,
             events,
             None,
+            speed_mode,
         )
     }
 
@@ -248,6 +308,7 @@ impl ActiveSession {
         db: StateDb,
         events: broadcast::Sender<NodeEvent>,
         mut initial_frame: Option<Frame>,
+        speed_mode: Arc<RwLock<SpeedLimitMode>>,
     ) -> Arc<Self> {
         let (rh, wh) = stream.into_split();
         let (writer, mut incoming_rx) = spawn_record_io(rh, wh, transport);
@@ -258,10 +319,19 @@ impl ActiveSession {
         let closed = Arc::new(AtomicBool::new(false));
         let superseded = Arc::new(AtomicBool::new(false));
         let superseded_notify = Arc::new(Notify::new());
+        let activated = Arc::new(AtomicBool::new(false));
+        let activation_notify = Arc::new(Notify::new());
+        let terminated = Arc::new(AtomicBool::new(false));
+        let terminated_notify = Arc::new(Notify::new());
         let peer_app_version = Arc::new(std::sync::RwLock::new(None));
         let peer_proto_version = Arc::new(std::sync::RwLock::new(None));
         let hello_sent = Arc::new(AtomicBool::new(false));
         let finalize_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_FINALIZES));
+        let peer_supports_speed = Arc::new(AtomicBool::new(false));
+        let initial_mode = *speed_mode
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let rate = Arc::new(SessionRateControl::new(initial_mode));
 
         let session = Arc::new(Self {
             peer_device_id: peer_device_id.clone(),
@@ -277,22 +347,61 @@ impl ActiveSession {
             peer_app_version: peer_app_version.clone(),
             peer_proto_version: peer_proto_version.clone(),
             hello_sent: hello_sent.clone(),
-        });
-
-        let _ = events.send(NodeEvent::PeerConnected {
-            device_id: peer_device_id.clone(),
+            speed_mode: speed_mode.clone(),
+            rate: rate.clone(),
+            peer_supports_speed: peer_supports_speed.clone(),
+            events: events.clone(),
+            activated: activated.clone(),
+            activation_notify: activation_notify.clone(),
+            terminated: terminated.clone(),
+            terminated_notify: terminated_notify.clone(),
         });
 
         tokio::spawn(async move {
+            // Engine-managed sessions wait for `install_session` activation, which happens only
+            // after any superseded session for the same peer finished aborting sinks / flushing
+            // resume state and released its ActiveStemGuard.
+            loop {
+                if activated.load(Ordering::SeqCst) || superseded.load(Ordering::SeqCst) {
+                    break;
+                }
+                let act = activation_notify.notified();
+                let sup = superseded_notify.notified();
+                tokio::pin!(act);
+                tokio::pin!(sup);
+                act.as_mut().enable();
+                sup.as_mut().enable();
+                if activated.load(Ordering::SeqCst) || superseded.load(Ordering::SeqCst) {
+                    break;
+                }
+                tokio::select! {
+                    _ = &mut act => {}
+                    _ = &mut sup => {}
+                }
+            }
+            if !superseded.load(Ordering::SeqCst) {
+                let _ = events.send(NodeEvent::PeerConnected {
+                    device_id: peer_device_id.clone(),
+                });
+            }
+
             let mut incoming_streams: HashMap<u32, IncomingStream> = HashMap::new();
             let mut cancelled_streams: HashMap<u32, Instant> = HashMap::new();
             let mut accepted_batches = AcceptedBatches::new(ACCEPTED_BATCHES_CAP);
             let mut last_rx = Instant::now();
+            let mut last_activity = Instant::now();
+            let mut pending_rtt_probe: Option<(u64, Instant)> = None;
+            let mut next_rtt_probe_id: u64 = 1;
             let mut hb_tick = tokio::time::interval_at(
                 tokio::time::Instant::now() + HEARTBEAT_INTERVAL,
                 HEARTBEAT_INTERVAL,
             );
             hb_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut rtt_tick = tokio::time::interval_at(
+                tokio::time::Instant::now() + AUTO_RTT_PROBE_INTERVAL,
+                AUTO_RTT_PROBE_INTERVAL,
+            );
+            rtt_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 if superseded.load(Ordering::SeqCst) {
                     break;
@@ -320,6 +429,29 @@ impl ActiveSession {
                                 }
                                 continue;
                             }
+                            _ = rtt_tick.tick() => {
+                                if let Some((_, sent_at)) = pending_rtt_probe {
+                                    if sent_at.elapsed() >= AUTO_RTT_PROBE_TIMEOUT {
+                                        pending_rtt_probe = None;
+                                    }
+                                }
+                                if rate.local_mode().is_auto()
+                                    && pending_rtt_probe.is_none()
+                                    && last_activity.elapsed() <= AUTO_RTT_ACTIVE_WINDOW
+                                {
+                                    let id = next_rtt_probe_id;
+                                    next_rtt_probe_id = next_rtt_probe_id.wrapping_add(1).max(1);
+                                    pending_rtt_probe = Some((id, Instant::now()));
+                                    let _ = writer
+                                        .send_ctrl(Frame::new(
+                                            FrameType::Ping,
+                                            0,
+                                            id.to_be_bytes().to_vec(),
+                                        ))
+                                        .await;
+                                }
+                                continue;
+                            }
                             r = incoming_rx.recv() => match r {
                                 Some(v) => v,
                                 None => break,
@@ -335,6 +467,9 @@ impl ActiveSession {
                     }
                 };
                 last_rx = Instant::now();
+                if !matches!(frame.frame_type, FrameType::Ping | FrameType::Pong) {
+                    last_activity = Instant::now();
+                }
                 match frame.frame_type {
                     FrameType::Hello => {
                         if let Ok(h) = decode_cbor::<HelloMsg>(&frame.payload) {
@@ -342,8 +477,20 @@ impl ActiveSession {
                             *peer_app_version.write().unwrap() = h
                                 .app_version
                                 .filter(|v| !v.trim().is_empty() && v.len() <= 32);
+                            let mode = *speed_mode.read().unwrap_or_else(|e| e.into_inner());
+                            peer_supports_speed.store(h.supports_speed_control, Ordering::SeqCst);
+                            let before = rate.effective_limit();
+                            let _ = rate.update_local_mode(mode);
+                            let (eff, src) = rate.apply_peer_limits(h.max_rx_bps);
+                            if before != (eff, src) {
+                                let _ = events.send(NodeEvent::EffectiveSpeedLimitChanged {
+                                    peer_device_id: peer_device_id.clone(),
+                                    effective_bps: eff,
+                                    source: src,
+                                });
+                            }
                             if !hello_sent.swap(true, Ordering::SeqCst) {
-                                let reply = build_hello_msg("", DeviceKind::Other, 0);
+                                let reply = build_hello_msg("", DeviceKind::Other, 0, mode);
                                 if let Ok(p) = encode_cbor(&reply) {
                                     if p.len() <= MAX_FRAME_PAYLOAD_LEN {
                                         let _ = writer
@@ -352,9 +499,57 @@ impl ActiveSession {
                                     }
                                 }
                             }
+                            // Sync the latest local preset once capability is known (covers mode
+                            // changes made between Hello emission and peer Hello arrival).
+                            if h.supports_speed_control {
+                                let upd = SpeedLimitUpdateMsg {
+                                    max_rx_bps: mode.rx_limit_bps(),
+                                    max_tx_bps: mode.tx_limit_bps(),
+                                    scope: SpeedLimitScope::Session,
+                                };
+                                if let Ok(p) = encode_cbor(&upd) {
+                                    if p.len() <= MAX_FRAME_PAYLOAD_LEN {
+                                        let _ = writer
+                                            .send_ctrl(Frame::new(
+                                                FrameType::SpeedLimitUpdate,
+                                                0,
+                                                p,
+                                            ))
+                                            .await;
+                                    }
+                                }
+                            }
                         }
                     }
-                    FrameType::Pong => {}
+                    FrameType::Pong => {
+                        // Auto congestion control samples pure transport RTT from our own
+                        // tagged Ping/Pong probes (never ChunkAck, which includes disk/serialization).
+                        if let Some((eff, src)) = handle_rtt_pong(
+                            &frame.payload,
+                            &mut pending_rtt_probe,
+                            &rate,
+                            Instant::now(),
+                        ) {
+                            let _ = events.send(NodeEvent::EffectiveSpeedLimitChanged {
+                                peer_device_id: peer_device_id.clone(),
+                                effective_bps: eff,
+                                source: src,
+                            });
+                        }
+                    }
+                    FrameType::SpeedLimitUpdate => {
+                        if let Ok(upd) = decode_cbor::<SpeedLimitUpdateMsg>(&frame.payload) {
+                            let before = rate.effective_limit();
+                            let (eff, src) = rate.apply_peer_limits(upd.max_rx_bps);
+                            if before != (eff, src) {
+                                let _ = events.send(NodeEvent::EffectiveSpeedLimitChanged {
+                                    peer_device_id: peer_device_id.clone(),
+                                    effective_bps: eff,
+                                    source: src,
+                                });
+                            }
+                        }
+                    }
                     FrameType::Rekey => {
                         let _ = events.send(NodeEvent::RekeyCompleted {
                             peer_device_id: peer_device_id.clone(),
@@ -500,7 +695,12 @@ impl ActiveSession {
                                     msg.reason,
                                     CancelReason::PeerDisconnected | CancelReason::Timeout
                                 );
-                                let _ = s.sink.abort(keep).await;
+                                if let Err(e) = s.sink.abort(keep).await {
+                                    tracing::warn!(
+                                        stream_id = frame.stream_id,
+                                        "incoming sink abort (keep={keep}) failed: {e}"
+                                    );
+                                }
                             } else {
                                 let dispatched = dispatch_stream_event(
                                     &stream_waiters,
@@ -565,9 +765,19 @@ impl ActiveSession {
             }
 
             // Preserve all incomplete `.part` + `.resume` files on disconnect for seamless resume!
-            for (_, st) in incoming_streams.drain() {
-                let _ = st.sink.abort(true).await;
+            for (stream_id, st) in incoming_streams.drain() {
+                if let Err(e) = st.sink.abort(true).await {
+                    tracing::warn!(
+                        stream_id,
+                        "incoming sink abort(true) during teardown failed: {e}"
+                    );
+                }
             }
+            // Also wait for detached finalize tasks so every sink guard (abort + finalize) is
+            // released before `terminated` unblocks a replacement session for the same peer.
+            let _ = finalize_sem
+                .acquire_many(MAX_CONCURRENT_FINALIZES as u32)
+                .await;
             closed.store(true, Ordering::SeqCst);
             offer_waiters.lock().await.clear();
             stream_waiters.lock().await.clear();
@@ -577,9 +787,41 @@ impl ActiveSession {
                     device_id: peer_device_id,
                 });
             }
+            terminated.store(true, Ordering::SeqCst);
+            terminated_notify.notify_waiters();
         });
 
         session
+    }
+
+    /// Allows the session task to begin processing frames (engine calls this after prior teardown).
+    pub(crate) fn activate(&self) {
+        if !self.activated.swap(true, Ordering::SeqCst) {
+            self.activation_notify.notify_waiters();
+        }
+    }
+
+    /// Waits until the session task has fully drained/aborted incoming sinks and released guards.
+    async fn wait_terminated(&self) {
+        loop {
+            if self.terminated.load(Ordering::SeqCst) {
+                return;
+            }
+            let notified = self.terminated_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.terminated.load(Ordering::SeqCst) {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Bounded teardown wait so a stuck peer/finalize cannot block session replacement forever.
+    pub(crate) async fn wait_terminated_timeout(&self, timeout: Duration) -> bool {
+        tokio::time::timeout(timeout, self.wait_terminated())
+            .await
+            .is_ok()
     }
 
     pub fn is_closed(&self) -> bool {
@@ -602,7 +844,8 @@ impl ActiveSession {
         if self.hello_sent.swap(true, Ordering::SeqCst) {
             return;
         }
-        let msg = build_hello_msg(device_name, device_kind, listen_port);
+        let mode = *self.speed_mode.read().unwrap_or_else(|e| e.into_inner());
+        let msg = build_hello_msg(device_name, device_kind, listen_port, mode);
         if let Ok(p) = encode_cbor(&msg) {
             if p.len() <= MAX_FRAME_PAYLOAD_LEN {
                 let _ = self
@@ -613,6 +856,40 @@ impl ActiveSession {
         }
     }
 
+    /// Recomputes the session rate limit after the local speed preset changed and notifies the peer
+    /// (only if the peer advertised support for `SpeedLimitUpdate`, keeping old v1 peers connected).
+    pub async fn refresh_local_speed_mode(&self) {
+        let mode = *self.speed_mode.read().unwrap_or_else(|e| e.into_inner());
+        let before = self.rate.effective_limit();
+        let (eff, src) = self.rate.update_local_mode(mode);
+        if before != (eff, src) {
+            let _ = self.events.send(NodeEvent::EffectiveSpeedLimitChanged {
+                peer_device_id: self.peer_device_id.clone(),
+                effective_bps: eff,
+                source: src,
+            });
+        }
+        if self.peer_supports_speed.load(Ordering::SeqCst) {
+            let msg = SpeedLimitUpdateMsg {
+                max_rx_bps: mode.rx_limit_bps(),
+                max_tx_bps: mode.tx_limit_bps(),
+                scope: SpeedLimitScope::Session,
+            };
+            if let Ok(p) = encode_cbor(&msg) {
+                if p.len() <= MAX_FRAME_PAYLOAD_LEN {
+                    let _ = self
+                        .writer
+                        .send_ctrl(Frame::new(FrameType::SpeedLimitUpdate, 0, p))
+                        .await;
+                }
+            }
+        }
+    }
+
+    pub fn effective_speed_limit(&self) -> (Option<u64>, SpeedLimitSource) {
+        self.rate.effective_limit()
+    }
+
     pub async fn force_rekey(&self) -> Result<(), CoreError> {
         self.writer
             .send_ctrl(Frame::new(FrameType::Rekey, 0, Vec::new()))
@@ -620,16 +897,20 @@ impl ActiveSession {
     }
 
     pub async fn close_gracefully(&self) {
-        let _ = self
-            .writer
-            .send_ctrl(Frame::new(FrameType::Goodbye, 0, Vec::new()))
-            .await;
+        // Bounded: an unresponsive/low-window peer must not block session replacement or shutdown.
+        let _ = tokio::time::timeout(
+            Duration::from_millis(500),
+            self.writer
+                .send_ctrl(Frame::new(FrameType::Goodbye, 0, Vec::new())),
+        )
+        .await;
         self.closed.store(true, Ordering::SeqCst);
     }
 
     /// Marks this session as replaced by a newer session so it closes immediately without emitting `PeerDisconnected`.
     pub async fn mark_superseded_and_close(&self) {
         self.superseded.store(true, Ordering::SeqCst);
+        self.closed.store(true, Ordering::SeqCst);
         self.superseded_notify.notify_waiters();
         self.close_gracefully().await;
     }
@@ -800,6 +1081,7 @@ impl ActiveSession {
             let hook = slice_hook.clone();
             let cflag = cancel_flag.clone();
             let pcb = progress_cb.clone();
+            let stream_rate = self.rate.clone();
 
             join_set.spawn(async move {
                 let _permit = permit;
@@ -821,6 +1103,7 @@ impl ActiveSession {
                     hook,
                     cflag,
                     pcb,
+                    stream_rate,
                 )
                 .await;
                 waiters.lock().await.remove(&stream_id);
@@ -921,6 +1204,222 @@ impl ActiveSession {
     }
 }
 
+struct ProgressEmitter {
+    cb: Option<ProgressCallback>,
+    file_id: u32,
+    last_emitted: u64,
+    emitted_any: bool,
+    pending: Option<u64>,
+    last_emit: Instant,
+}
+
+impl ProgressEmitter {
+    fn new(cb: Option<ProgressCallback>, file_id: u32, initial: Option<u64>) -> Self {
+        let mut emitter = Self {
+            cb,
+            file_id,
+            last_emitted: 0,
+            emitted_any: false,
+            pending: None,
+            last_emit: Instant::now()
+                .checked_sub(PROGRESS_MIN_INTERVAL)
+                .unwrap_or_else(Instant::now),
+        };
+        if let Some(v) = initial {
+            emitter.update(v);
+        }
+        emitter
+    }
+
+    fn update(&mut self, value: u64) {
+        if self.cb.is_none() {
+            return;
+        }
+        self.pending = Some(value);
+        self.maybe_emit(false);
+    }
+
+    fn maybe_emit(&mut self, force: bool) {
+        let Some(cb) = self.cb.as_ref() else {
+            self.pending = None;
+            return;
+        };
+        let Some(value) = self.pending else {
+            return;
+        };
+        let changed = !self.emitted_any || value != self.last_emitted;
+        let due = changed
+            && (force
+                || self.last_emit.elapsed() >= PROGRESS_MIN_INTERVAL
+                || value.abs_diff(self.last_emitted) >= PROGRESS_MIN_BYTES);
+        if due {
+            cb(self.file_id, value);
+            self.last_emitted = value;
+            self.emitted_any = true;
+            self.last_emit = Instant::now();
+            self.pending = None;
+        }
+    }
+}
+
+impl Drop for ProgressEmitter {
+    fn drop(&mut self) {
+        self.maybe_emit(true);
+    }
+}
+
+/// Matches a tagged Pong to the outstanding Auto RTT probe and feeds transport RTT into Auto.
+fn handle_rtt_pong(
+    payload: &[u8],
+    pending: &mut Option<(u64, Instant)>,
+    rate: &SessionRateControl,
+    now: Instant,
+) -> Option<(Option<u64>, SpeedLimitSource)> {
+    if payload.len() != 8 {
+        return None;
+    }
+    let id = u64::from_be_bytes([
+        payload[0], payload[1], payload[2], payload[3], payload[4], payload[5], payload[6],
+        payload[7],
+    ]);
+    let (pending_id, sent_at) = (*pending)?;
+    if pending_id != id {
+        return None;
+    }
+    *pending = None;
+    let rtt_ms = now
+        .saturating_duration_since(sent_at)
+        .as_millis()
+        .min(u32::MAX as u128) as u32;
+    rate.record_rtt_sample(rtt_ms, now)
+}
+
+#[derive(Debug)]
+enum OutboundStop {
+    Cancel(StreamCancelMsg),
+    Failed(FileTransferError),
+    Closed,
+}
+
+fn handle_outbound_event(
+    ev: OutboundStreamEvent,
+    inflight: &mut VecDeque<u32>,
+    window: &mut usize,
+) -> Result<(), OutboundStop> {
+    match ev {
+        OutboundStreamEvent::ChunkAck(ack) => {
+            if !ack.ok {
+                return Err(OutboundStop::Failed(FileTransferError::StorageIo {
+                    message: format!("receiver rejected chunk {}", ack.chunk_idx),
+                }));
+            }
+            *window = (ack.window_credit as usize).clamp(1, MAX_SEND_CHUNK_WINDOW);
+            if let Some(pos) = inflight.iter().position(|idx| *idx == ack.chunk_idx) {
+                // Auto congestion control intentionally does NOT sample ChunkAck latency.
+                inflight.remove(pos);
+            }
+            Ok(())
+        }
+        OutboundStreamEvent::Cancel(c) => Err(OutboundStop::Cancel(c)),
+        OutboundStreamEvent::FileDone(done) => {
+            if done.ok {
+                Ok(())
+            } else {
+                Err(OutboundStop::Failed(
+                    done.error.unwrap_or(FileTransferError::HashMismatch),
+                ))
+            }
+        }
+        OutboundStreamEvent::FileAccept(_) => Ok(()),
+    }
+}
+
+fn outcome_from_outbound_stop(
+    file_id: u32,
+    rel_path: String,
+    stop: OutboundStop,
+    ev_overflow: &AtomicBool,
+    closed_reason: &str,
+) -> FileSendOutcome {
+    match stop {
+        OutboundStop::Cancel(c) => FileSendOutcome::Cancelled {
+            file_id,
+            rel_path,
+            reason: c.detail.unwrap_or_else(|| format!("{:?}", c.reason)),
+            shortfall_bytes: c.shortfall_bytes,
+            reclaimable_orphan_bytes: c.reclaimable_orphan_bytes,
+        },
+        OutboundStop::Failed(error) => FileSendOutcome::Failed {
+            file_id,
+            rel_path,
+            error,
+        },
+        OutboundStop::Closed => {
+            let reason = if ev_overflow.load(Ordering::SeqCst) {
+                "stream event queue overflowed (receiver flooded events)"
+            } else {
+                closed_reason
+            };
+            FileSendOutcome::Cancelled {
+                file_id,
+                rel_path,
+                reason: reason.into(),
+                shortfall_bytes: None,
+                reclaimable_orphan_bytes: None,
+            }
+        }
+    }
+}
+
+async fn wait_abort_outcome(
+    writer: &SessionWriter,
+    stream_id: u32,
+    file_id: u32,
+    rel_path: String,
+    abort: WaitAbort,
+    waiting_for: &str,
+) -> FileSendOutcome {
+    match abort {
+        WaitAbort::Cancelled => {
+            send_cancel(
+                writer,
+                stream_id,
+                CancelReason::UserCancelled,
+                "cancelled by caller",
+                None,
+                None,
+            )
+            .await;
+            FileSendOutcome::Cancelled {
+                file_id,
+                rel_path,
+                reason: "cancelled by caller".into(),
+                shortfall_bytes: None,
+                reclaimable_orphan_bytes: None,
+            }
+        }
+        WaitAbort::Timeout => {
+            let detail = format!("timed out waiting for {waiting_for}");
+            send_cancel(
+                writer,
+                stream_id,
+                CancelReason::Timeout,
+                &detail,
+                None,
+                None,
+            )
+            .await;
+            FileSendOutcome::Cancelled {
+                file_id,
+                rel_path,
+                reason: detail,
+                shortfall_bytes: None,
+                reclaimable_orphan_bytes: None,
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn send_single_stream(
     stream_id: u32,
@@ -934,6 +1433,7 @@ async fn send_single_stream(
     slice_hook: Option<SliceHook>,
     cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
     progress_cb: Option<ProgressCallback>,
+    rate: Arc<SessionRateControl>,
 ) -> FileSendOutcome {
     let file_id = item.file_id;
     let rel_path = item.rel_path.clone();
@@ -1085,11 +1585,15 @@ async fn send_single_stream(
     // `bytes_sent` tracks wire bytes transmitted on this attempt; `progress_bytes` tracks cumulative file progress.
     let mut bytes_sent = 0u64;
     let mut progress_bytes = resumed_bytes;
-    if progress_bytes > 0 {
-        if let Some(ref cb) = progress_cb {
-            cb(file_id, progress_bytes);
-        }
-    }
+    let mut progress = ProgressEmitter::new(
+        progress_cb,
+        file_id,
+        if resumed_bytes > 0 {
+            Some(resumed_bytes)
+        } else {
+            None
+        },
+    );
     let mut chunk_idx = 0u32;
 
     let mut chunk_buf = vec![0u8; CHUNK_SIZE];
@@ -1118,6 +1622,8 @@ async fn send_single_stream(
         _ => None,
     };
     let mut mem_offset = 0usize;
+    let mut inflight: VecDeque<u32> = VecDeque::new();
+    let mut window: usize = MAX_SEND_CHUNK_WINDOW;
 
     loop {
         if cancel_flag
@@ -1140,6 +1646,58 @@ async fn send_single_stream(
                 shortfall_bytes: None,
                 reclaimable_orphan_bytes: None,
             };
+        }
+
+        // Drain already-arrived outbound events before deciding our next step.
+        while let Ok(ev) = ev_rx.try_recv() {
+            if let Err(stop) = handle_outbound_event(ev, &mut inflight, &mut window) {
+                return outcome_from_outbound_stop(
+                    file_id,
+                    rel_path,
+                    stop,
+                    &ev_overflow,
+                    "connection closed waiting for chunk ack",
+                );
+            }
+        }
+
+        // Sliding window: never keep more than `window` chunks unacknowledged.
+        while inflight.len() >= window {
+            match recv_stream_event_with_timeout(&mut ev_rx, CHUNK_ACK_TIMEOUT, cancel_flag.as_deref())
+                .await
+            {
+                Ok(Some(ev)) => {
+                    if let Err(stop) = handle_outbound_event(ev, &mut inflight, &mut window) {
+                        return outcome_from_outbound_stop(
+                            file_id,
+                            rel_path,
+                            stop,
+                            &ev_overflow,
+                            "connection closed waiting for chunk ack",
+                        );
+                    }
+                }
+                Ok(None) => {
+                    return outcome_from_outbound_stop(
+                        file_id,
+                        rel_path,
+                        OutboundStop::Closed,
+                        &ev_overflow,
+                        "connection closed waiting for chunk ack",
+                    );
+                }
+                Err(abort) => {
+                    return wait_abort_outcome(
+                        &writer,
+                        stream_id,
+                        file_id,
+                        rel_path,
+                        abort,
+                        "ChunkAck",
+                    )
+                    .await;
+                }
+            }
         }
 
         let n = match &item.source {
@@ -1301,16 +1859,16 @@ async fn send_single_stream(
         // Send slices of exact 32 KiB (32 slices = 1 MiB).
         let mut slice_offset = 0usize;
         while slice_offset < n {
-            // Check asynchronously for early cancel / disk_full from receiver.
-            if let Ok(ev) = ev_rx.try_recv() {
-                if let OutboundStreamEvent::Cancel(c) = ev {
-                    return FileSendOutcome::Cancelled {
+            // Check asynchronously for early cancel / disk_full / acks from earlier chunks.
+            while let Ok(ev) = ev_rx.try_recv() {
+                if let Err(stop) = handle_outbound_event(ev, &mut inflight, &mut window) {
+                    return outcome_from_outbound_stop(
                         file_id,
                         rel_path,
-                        reason: c.detail.unwrap_or_else(|| format!("{:?}", c.reason)),
-                        shortfall_bytes: c.shortfall_bytes,
-                        reclaimable_orphan_bytes: c.reclaimable_orphan_bytes,
-                    };
+                        stop,
+                        &ev_overflow,
+                        "connection closed waiting for chunk ack",
+                    );
                 }
             }
 
@@ -1349,6 +1907,9 @@ async fn send_single_stream(
                 }
             }
 
+            // Dual-end rate limit: pace payload bytes through the shared token bucket.
+            rate.limiter().acquire(take as u64).await;
+
             let payload = encode_data_slice(
                 chunk_idx,
                 slice_offset as u32,
@@ -1373,9 +1934,7 @@ async fn send_single_stream(
             if let Some(ts) = item.total_size {
                 progress_bytes = progress_bytes.min(ts);
             }
-            if let Some(ref cb) = progress_cb {
-                cb(file_id, progress_bytes);
-            }
+            progress.update(progress_bytes);
         }
 
         let mut ch = StreamHasher::new();
@@ -1398,84 +1957,38 @@ async fn send_single_stream(
                 reclaimable_orphan_bytes: None,
             };
         }
+        inflight.push_back(chunk_idx);
+        chunk_idx += 1;
+    }
 
-        // Wait for chunk ack / cancel with timeout so stalled receivers never deadlock permits.
-        loop {
-            match recv_stream_event_with_timeout(&mut ev_rx, CHUNK_ACK_TIMEOUT, cancel_flag.as_deref()).await {
-                Ok(Some(OutboundStreamEvent::ChunkAck(ack))) if ack.chunk_idx == chunk_idx && ack.ok => {
-                    break;
-                }
-                Ok(Some(OutboundStreamEvent::Cancel(c))) => {
-                    return FileSendOutcome::Cancelled {
+    // Only send StreamEof after every in-flight chunk has been acknowledged ok.
+    while !inflight.is_empty() {
+        match recv_stream_event_with_timeout(&mut ev_rx, CHUNK_ACK_TIMEOUT, cancel_flag.as_deref()).await {
+            Ok(Some(ev)) => {
+                if let Err(stop) = handle_outbound_event(ev, &mut inflight, &mut window) {
+                    return outcome_from_outbound_stop(
                         file_id,
                         rel_path,
-                        reason: c.detail.unwrap_or_else(|| format!("{:?}", c.reason)),
-                        shortfall_bytes: c.shortfall_bytes,
-                        reclaimable_orphan_bytes: c.reclaimable_orphan_bytes,
-                    };
+                        stop,
+                        &ev_overflow,
+                        "connection closed waiting for chunk ack",
+                    );
                 }
-                Ok(Some(OutboundStreamEvent::FileDone(done))) if !done.ok => {
-                    return FileSendOutcome::Failed {
-                        file_id,
-                        rel_path,
-                        error: done.error.unwrap_or(FileTransferError::HashMismatch),
-                    };
-                }
-                Ok(None) => {
-                    let reason = if ev_overflow.load(Ordering::SeqCst) {
-                        "stream event queue overflowed (receiver flooded events)"
-                    } else {
-                        "connection closed waiting for chunk ack"
-                    };
-                    return FileSendOutcome::Cancelled {
-                        file_id,
-                        rel_path,
-                        reason: reason.into(),
-                        shortfall_bytes: None,
-                        reclaimable_orphan_bytes: None,
-                    };
-                }
-                Err(WaitAbort::Cancelled) => {
-                    send_cancel(
-                        &writer,
-                        stream_id,
-                        CancelReason::UserCancelled,
-                        "cancelled by caller",
-                        None,
-                        None,
-                    )
+            }
+            Ok(None) => {
+                return outcome_from_outbound_stop(
+                    file_id,
+                    rel_path,
+                    OutboundStop::Closed,
+                    &ev_overflow,
+                    "connection closed waiting for chunk ack",
+                );
+            }
+            Err(abort) => {
+                return wait_abort_outcome(&writer, stream_id, file_id, rel_path, abort, "ChunkAck")
                     .await;
-                    return FileSendOutcome::Cancelled {
-                        file_id,
-                        rel_path,
-                        reason: "cancelled by caller".into(),
-                        shortfall_bytes: None,
-                        reclaimable_orphan_bytes: None,
-                    };
-                }
-                Err(WaitAbort::Timeout) => {
-                    send_cancel(
-                        &writer,
-                        stream_id,
-                        CancelReason::Timeout,
-                        "timed out waiting for ChunkAck",
-                        None,
-                        None,
-                    )
-                    .await;
-                    return FileSendOutcome::Cancelled {
-                        file_id,
-                        rel_path,
-                        reason: "timed out waiting for ChunkAck".into(),
-                        shortfall_bytes: None,
-                        reclaimable_orphan_bytes: None,
-                    };
-                }
-                _ => {}
             }
         }
-
-        chunk_idx += 1;
     }
 
     let file_digest = file_hasher.finalize();
@@ -2342,5 +2855,81 @@ mod tests {
             reclaimable_orphan_bytes: None,
         };
         assert!(encode_cbor(&msg).unwrap().len() < MAX_FRAME_PAYLOAD_LEN);
+    }
+
+    #[test]
+    fn sliding_window_handles_out_of_order_ack_and_credit_clamp() {
+        let mut inflight = VecDeque::from([1u32, 2, 3]);
+        let mut window = 3usize;
+        // Out-of-order ack for chunk 2 with an oversized credit is clamped to receiver window.
+        handle_outbound_event(
+            OutboundStreamEvent::ChunkAck(ChunkAckMsg { chunk_idx: 2, ok: true, window_credit: 99 }),
+            &mut inflight,
+            &mut window,
+        )
+        .unwrap();
+        assert_eq!(window, MAX_SEND_CHUNK_WINDOW);
+        assert_eq!(inflight.iter().copied().collect::<Vec<_>>(), vec![1, 3]);
+        // Credit 0 clamps up to 1; unknown chunk ack is ignored without panicking.
+        handle_outbound_event(
+            OutboundStreamEvent::ChunkAck(ChunkAckMsg { chunk_idx: 77, ok: true, window_credit: 0 }),
+            &mut inflight,
+            &mut window,
+        )
+        .unwrap();
+        assert_eq!(window, 1);
+        assert_eq!(inflight.len(), 2);
+        // ok=false/FileDone(false) stops the stream.
+        let stop = handle_outbound_event(
+            OutboundStreamEvent::ChunkAck(ChunkAckMsg { chunk_idx: 1, ok: false, window_credit: 4 }),
+            &mut inflight,
+            &mut window,
+        );
+        assert!(matches!(stop, Err(OutboundStop::Failed(_))));
+        let stop = handle_outbound_event(
+            OutboundStreamEvent::FileDone(FileDoneMsg { ok: false, error: None, final_name: None, bytes_received: 0 }),
+            &mut inflight,
+            &mut window,
+        );
+        assert!(matches!(stop, Err(OutboundStop::Failed(FileTransferError::HashMismatch))));
+    }
+
+    #[test]
+    fn auto_rtt_uses_tagged_ping_pong_samples_only() {
+        use crate::transfer::rate::AUTO_MAX_CEILING_BPS;
+        let rate = SessionRateControl::new(SpeedLimitMode::Auto);
+        let t0 = Instant::now();
+        // Establish a ~10ms transport baseline via 5 tagged Pong samples.
+        for i in 0..5u64 {
+            let sent = t0 + Duration::from_millis(i * 100);
+            let now = sent + Duration::from_millis(10);
+            let mut pending = Some((i + 1, sent));
+            let upd = handle_rtt_pong(&(i + 1).to_be_bytes(), &mut pending, &rate, now);
+            assert!(upd.is_none());
+            assert!(pending.is_none());
+        }
+        // Mismatched id or wrong payload length is ignored and leaves the probe pending.
+        let sent = t0 + Duration::from_secs(1);
+        let mut pending = Some((42, sent));
+        assert!(handle_rtt_pong(&41u64.to_be_bytes(), &mut pending, &rate, sent).is_none());
+        assert!(pending.is_some());
+        assert!(handle_rtt_pong(&[], &mut pending, &rate, sent).is_none());
+        assert!(pending.is_some());
+
+        // High RTT pongs (40ms > 10ms base + 15ms) back off Auto after two high evaluations.
+        let mut backed_off = None;
+        let mut t = t0 + Duration::from_secs(2);
+        for _ in 0..12 {
+            t += Duration::from_millis(100);
+            let mut pending = Some((7, t - Duration::from_millis(40)));
+            if let Some(update) = handle_rtt_pong(&7u64.to_be_bytes(), &mut pending, &rate, t) {
+                backed_off = Some(update);
+                break;
+            }
+        }
+        let (eff, src) = backed_off.expect("Ping/Pong RTT samples must drive Auto backoff");
+        assert!(eff.unwrap() < AUTO_MAX_CEILING_BPS);
+        assert_eq!(src, SpeedLimitSource::Auto);
+        // ChunkAck path no longer has access to the Auto controller (signature takes no rate).
     }
 }
