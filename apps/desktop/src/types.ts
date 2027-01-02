@@ -3,6 +3,7 @@ export type ReceivePolicy = "ask" | "auto" | "reject";
 export type ReceiveDestination = "default" | "agent_inbox";
 export type TransferSource = "user" | "mcp";
 export type SpeedLimitSource = "unlimited" | "local" | "peer" | "both" | "auto";
+export type RemoteScope = "media" | "presentation" | "power" | "pointer";
 export type SpeedLimitMode =
   | { kind: "unlimited" }
   | { kind: "auto" }
@@ -65,6 +66,9 @@ export interface PairedDeviceView {
   peer_proto_version?: number | null;
   effective_speed_bps?: number | null;
   speed_limit_source?: SpeedLimitSource;
+  remote_control_allowed: boolean;
+  remote_control_scopes: RemoteScope[];
+  remote_session_active: boolean;
 }
 
 export interface UpdateInfo {

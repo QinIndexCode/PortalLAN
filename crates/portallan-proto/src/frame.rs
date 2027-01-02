@@ -34,6 +34,11 @@ pub enum FrameType {
 
     TextMsg = 0x30,
     TextAck = 0x31,
+
+    RemoteGrant = 0x41,
+    RemoteCmd = 0x42,
+    RemotePointer = 0x43,
+    RemoteAck = 0x44,
 }
 
 impl FrameType {
@@ -59,6 +64,10 @@ impl FrameType {
             0x27 => Some(Self::StreamCancel),
             0x30 => Some(Self::TextMsg),
             0x31 => Some(Self::TextAck),
+            0x41 => Some(Self::RemoteGrant),
+            0x42 => Some(Self::RemoteCmd),
+            0x43 => Some(Self::RemotePointer),
+            0x44 => Some(Self::RemoteAck),
             _ => None,
         }
     }
@@ -307,5 +316,22 @@ mod tests {
         let raw = f.encode().unwrap();
         assert_eq!(raw[1], 0x08);
         assert_eq!(Frame::decode(&raw).unwrap(), f);
+    }
+
+    #[test]
+    fn remote_control_frame_types_roundtrip() {
+        for (byte, ty) in [
+            (0x41, FrameType::RemoteGrant),
+            (0x42, FrameType::RemoteCmd),
+            (0x43, FrameType::RemotePointer),
+            (0x44, FrameType::RemoteAck),
+        ] {
+            assert_eq!(FrameType::from_u8(byte), Some(ty));
+            let f = Frame::new(ty, 0, vec![byte]);
+            let raw = f.encode().unwrap();
+            assert_eq!(raw[1], byte);
+            assert_eq!(Frame::decode(&raw).unwrap(), f);
+        }
+        assert_eq!(FrameType::from_u8(0x45), None);
     }
 }

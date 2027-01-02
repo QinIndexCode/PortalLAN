@@ -4,6 +4,8 @@ mod apk_share;
 mod i18n;
 mod ipc;
 mod platform_win;
+#[cfg(windows)]
+mod remote_win;
 mod updater;
 
 use async_trait::async_trait;
@@ -27,7 +29,7 @@ use portallan_mcp::{
     ConfirmCallback, ConfirmRequest, GuardPolicy, McpServer, McpServerHandle, McpState,
 };
 use portallan_proto::message::{
-    DeviceKind, ReceiveDestination, SpeedLimitMode, TransferSource,
+    DeviceKind, ReceiveDestination, RemoteScope, SpeedLimitMode, TransferSource,
 };
 use portallan_proto::{DEFAULT_TCP_PORT, DEFAULT_UDP_PORT, ORPHAN_PART_TTL_SECS};
 use serde::{Deserialize, Serialize};
@@ -240,6 +242,9 @@ struct PairedDeviceView {
     peer_proto_version: Option<u8>,
     effective_speed_bps: Option<u64>,
     speed_limit_source: String,
+    remote_control_allowed: bool,
+    remote_control_scopes: Vec<RemoteScope>,
+    remote_session_active: bool,
 }
 
 fn speed_source_key(src: SpeedLimitSource) -> &'static str {
@@ -1221,6 +1226,11 @@ async fn list_devices(state: State<'_, AppState>) -> Result<Vec<PairedDeviceView
         } else {
             (None, "unlimited".to_string())
         };
+        let remote_session_active = if online {
+            state.node.is_remote_session_active(&d.device_id).await
+        } else {
+            false
+        };
         let mcp_active = live.iter().any(|t| {
             t.peer_device_id == d.device_id
                 && t.status == "in_progress"
@@ -1245,6 +1255,9 @@ async fn list_devices(state: State<'_, AppState>) -> Result<Vec<PairedDeviceView
             peer_proto_version,
             effective_speed_bps,
             speed_limit_source,
+            remote_control_allowed: d.remote_control_allowed,
+            remote_control_scopes: d.remote_control_scopes,
+            remote_session_active,
         });
     }
     Ok(out)
@@ -1593,6 +1606,37 @@ async fn set_agent_send_allowed(
         .db()
         .set_agent_send_allowed(&device_id, allowed)
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn set_peer_remote_control(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    device_id: String,
+    allowed: bool,
+) -> Result<(), String> {
+    let scopes = if allowed {
+        RemoteScope::all().to_vec()
+    } else {
+        Vec::new()
+    };
+    state
+        .node
+        .set_peer_remote_control(&device_id, allowed, &scopes)
+        .await
+        .map_err(|e| e.to_string())?;
+    let _ = app.emit("state-updated", ());
+    Ok(())
+}
+
+#[tauri::command]
+async fn emergency_stop_remote_control(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    state.node.emergency_stop_remote_control().await;
+    let _ = app.emit("state-updated", ());
+    Ok(())
 }
 
 #[tauri::command]
@@ -2180,6 +2224,8 @@ fn main() {
     let node = Arc::new(
         PortalNode::new(node_cfg, vault, db, storage).expect("failed to init PortalNode"),
     );
+    #[cfg(windows)]
+    node.set_remote_executor(Arc::new(remote_win::WindowsRemoteExecutor::new()));
     let confirm_waiters: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let sas_waiters: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>> =
@@ -2639,6 +2685,8 @@ fn main() {
             toast_resize,
             send_clipboard_text,
             set_agent_send_allowed,
+            set_peer_remote_control,
+            emergency_stop_remote_control,
             set_receive_policy,
             revoke_device,
             set_receive_root,

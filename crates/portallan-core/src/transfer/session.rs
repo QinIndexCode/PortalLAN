@@ -2,6 +2,10 @@ use super::rate::{SessionRateControl, SpeedLimitSource};
 use super::record_io::{spawn_record_io, SessionWriter};
 use super::{BatchSendResult, FileSendOutcome, SendItem, SendSource};
 use crate::error::CoreError;
+use crate::remote::{
+    audit_remote_event, caps_support_scope, check_remote_authorization, scope_supported_by_caps,
+    PointerOutbox, RemoteControlContext, REMOTE_POINTER_FRAME_INTERVAL,
+};
 use crate::storage::{
     db::{ReceivePolicy, StateDb, TransferHistoryRecord},
     FileOpenSpec, FileSink, ReceiveStorage, SpaceRequest, StorageError, VolumeSpaceLedger,
@@ -16,8 +20,9 @@ use portallan_proto::frame::{
 use portallan_proto::message::{
     bitmap_get, decode_cbor, encode_cbor, CancelReason, ChunkAckMsg, DeviceKind, FileAcceptMsg,
     FileDoneMsg, FileOpenMsg, FileTransferError, HelloMsg, ReceiveDestination, RejectReason,
-    SpeedLimitMode, SpeedLimitScope, SpeedLimitUpdateMsg, StreamCancelMsg, TextAckMsg, TextMsg,
-    TransferAnswerMsg, TransferOfferMsg, TransferSource,
+    RemoteAckMsg, RemoteCmdMsg, RemoteCommand, RemoteControlCaps, RemoteErrorCode, RemoteGrantMsg,
+    RemotePointerMsg, RemoteScope, SpeedLimitMode, SpeedLimitScope, SpeedLimitUpdateMsg,
+    StreamCancelMsg, TextAckMsg, TextMsg, TransferAnswerMsg, TransferOfferMsg, TransferSource,
 };
 use portallan_proto::sanitize::{is_reserved_agent_inbox_segment, sanitize_relative_path};
 use portallan_proto::{
@@ -26,7 +31,7 @@ use portallan_proto::{
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Seek, SeekFrom};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -54,6 +59,57 @@ const AUTO_RTT_PROBE_INTERVAL: Duration = Duration::from_secs(1);
 const AUTO_RTT_ACTIVE_WINDOW: Duration = Duration::from_secs(3);
 /// Drop an unanswered RTT probe after this timeout so probing can resume.
 const AUTO_RTT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const REMOTE_CMD_RATE_LIMIT_PER_SEC: u32 = 20;
+const REMOTE_POINTER_RATE_LIMIT_PER_SEC: u32 = 120;
+const REMOTE_CMD_ACK_TIMEOUT: Duration = Duration::from_secs(5);
+const REMOTE_ACK_QUEUE_TIMEOUT: Duration = Duration::from_millis(200);
+const REMOTE_GRANT_QUEUE_TIMEOUT: Duration = Duration::from_millis(500);
+const REMOTE_DENIED_AUDIT_INTERVAL: Duration = Duration::from_secs(1);
+const REMOTE_POINTER_ACTIVITY_EVENT_INTERVAL: Duration = Duration::from_millis(500);
+
+struct RemoteRateWindow {
+    window_start: Instant,
+    cmds: u32,
+    pointers: u32,
+}
+
+impl RemoteRateWindow {
+    fn new(now: Instant) -> Self {
+        Self {
+            window_start: now,
+            cmds: 0,
+            pointers: 0,
+        }
+    }
+
+    fn maybe_reset(&mut self, now: Instant) {
+        if now.duration_since(self.window_start) >= Duration::from_secs(1) {
+            self.window_start = now;
+            self.cmds = 0;
+            self.pointers = 0;
+        }
+    }
+
+    fn allow_cmd(&mut self, now: Instant) -> bool {
+        self.maybe_reset(now);
+        if self.cmds >= REMOTE_CMD_RATE_LIMIT_PER_SEC {
+            false
+        } else {
+            self.cmds += 1;
+            true
+        }
+    }
+
+    fn allow_pointer(&mut self, now: Instant) -> bool {
+        self.maybe_reset(now);
+        if self.pointers >= REMOTE_POINTER_RATE_LIMIT_PER_SEC {
+            false
+        } else {
+            self.pointers += 1;
+            true
+        }
+    }
+}
 
 struct AcceptedBatches {
     set: HashSet<String>,
@@ -133,6 +189,7 @@ fn build_hello_msg(
     device_kind: DeviceKind,
     listen_port: u16,
     speed_mode: SpeedLimitMode,
+    remote_caps: RemoteControlCaps,
 ) -> HelloMsg {
     let mode = speed_mode.normalized();
     HelloMsg {
@@ -149,6 +206,10 @@ fn build_hello_msg(
         app_version: Some(env!("CARGO_PKG_VERSION").to_string()),
         max_rx_bps: mode.rx_limit_bps(),
         supports_speed_control: true,
+        // This protocol version understands remote frames in both controller and controlled roles;
+        // execution capabilities are advertised separately (empty for Noop controllers).
+        supports_remote_control: true,
+        remote_control_caps: Some(remote_caps),
     }
 }
 
@@ -196,6 +257,22 @@ pub enum NodeEvent {
         peer_device_id: String,
         effective_bps: Option<u64>,
         source: SpeedLimitSource,
+    },
+    /// Remote-control grant updated for `peer_device_id`. `local_grant == true` means this
+    /// device's policy towards the peer (inbound control); `false` means the peer's grant to us.
+    RemoteGrantChanged {
+        peer_device_id: String,
+        local_grant: bool,
+        allowed: bool,
+        scopes: Vec<RemoteScope>,
+        session_active: bool,
+        reason: Option<String>,
+    },
+    /// Emitted for discrete authorized remote commands and throttled pointer activity.
+    RemoteControlActivity {
+        peer_device_id: String,
+        command: String,
+        ok: bool,
     },
 }
 
@@ -247,6 +324,14 @@ pub struct ActiveSession {
     activation_notify: Arc<Notify>,
     terminated: Arc<AtomicBool>,
     terminated_notify: Arc<Notify>,
+    remote: Arc<RemoteControlContext>,
+    peer_supports_remote: Arc<AtomicBool>,
+    peer_remote_caps: Arc<RwLock<Option<RemoteControlCaps>>>,
+    peer_remote_grant: Arc<RwLock<Option<RemoteGrantMsg>>>,
+    remote_ack_waiters: Arc<Mutex<HashMap<u64, oneshot::Sender<RemoteAckMsg>>>>,
+    next_remote_cmd_id: AtomicU64,
+    remote_pointer: Arc<PointerOutbox>,
+    remote_session_granted: Arc<AtomicBool>,
 }
 
 impl ActiveSession {
@@ -269,6 +354,7 @@ impl ActiveSession {
             events,
             None,
             Arc::new(RwLock::new(SpeedLimitMode::Unlimited)),
+            Arc::new(RemoteControlContext::new()),
         );
         session.activate();
         session
@@ -284,6 +370,7 @@ impl ActiveSession {
         db: StateDb,
         events: broadcast::Sender<NodeEvent>,
         speed_mode: Arc<RwLock<SpeedLimitMode>>,
+        remote: Arc<RemoteControlContext>,
     ) -> Arc<Self> {
         Self::spawn_with_initial_frame(
             peer_device_id,
@@ -295,6 +382,7 @@ impl ActiveSession {
             events,
             None,
             speed_mode,
+            remote,
         )
     }
 
@@ -309,6 +397,7 @@ impl ActiveSession {
         events: broadcast::Sender<NodeEvent>,
         mut initial_frame: Option<Frame>,
         speed_mode: Arc<RwLock<SpeedLimitMode>>,
+        remote: Arc<RemoteControlContext>,
     ) -> Arc<Self> {
         let (rh, wh) = stream.into_split();
         let (writer, mut incoming_rx) = spawn_record_io(rh, wh, transport);
@@ -328,6 +417,12 @@ impl ActiveSession {
         let hello_sent = Arc::new(AtomicBool::new(false));
         let finalize_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_FINALIZES));
         let peer_supports_speed = Arc::new(AtomicBool::new(false));
+        let peer_supports_remote = Arc::new(AtomicBool::new(false));
+        let peer_remote_caps = Arc::new(RwLock::new(None));
+        let peer_remote_grant = Arc::new(RwLock::new(None));
+        let remote_ack_waiters = Arc::new(Mutex::new(HashMap::<u64, oneshot::Sender<RemoteAckMsg>>::new()));
+        let remote_pointer = Arc::new(PointerOutbox::new());
+        let remote_session_granted = Arc::new(AtomicBool::new(false));
         let initial_mode = *speed_mode
             .read()
             .unwrap_or_else(|e| e.into_inner());
@@ -355,7 +450,70 @@ impl ActiveSession {
             activation_notify: activation_notify.clone(),
             terminated: terminated.clone(),
             terminated_notify: terminated_notify.clone(),
+            remote: remote.clone(),
+            peer_supports_remote: peer_supports_remote.clone(),
+            peer_remote_caps: peer_remote_caps.clone(),
+            peer_remote_grant: peer_remote_grant.clone(),
+            remote_ack_waiters: remote_ack_waiters.clone(),
+            next_remote_cmd_id: AtomicU64::new(1),
+            remote_pointer: remote_pointer.clone(),
+            remote_session_granted: remote_session_granted.clone(),
         });
+        let session_ref = session.clone();
+
+        // Dedicated pointer pacing task: only coalesced frames from the outbox ever touch the
+        // control lane, paced at <= ~111 frames/s so REKEY/Ping/ChunkAck cannot be starved.
+        {
+            let outbox = remote_pointer.clone();
+            let writer_p = writer.clone();
+            let closed_p = closed.clone();
+            let peer_supports_remote_p = peer_supports_remote.clone();
+            tokio::spawn(async move {
+                loop {
+                    if closed_p.load(Ordering::SeqCst) || outbox.is_closed() {
+                        break;
+                    }
+                    if let Some(event) = outbox.take_next() {
+                        if peer_supports_remote_p.load(Ordering::SeqCst) {
+                            match encode_cbor(&event) {
+                                Ok(payload) if payload.len() <= MAX_FRAME_PAYLOAD_LEN => {
+                                    match tokio::time::timeout(
+                                        Duration::from_millis(500),
+                                        writer_p.send_pointer(Frame::new(
+                                            FrameType::RemotePointer,
+                                            0,
+                                            payload,
+                                        )),
+                                    )
+                                    .await
+                                    {
+                                        Ok(Ok(())) => {}
+                                        Ok(Err(_)) => break,
+                                        Err(_) => {
+                                            tracing::warn!(
+                                                "dropping RemotePointer frame: pointer lane backpressure"
+                                            );
+                                        }
+                                    }
+                                }
+                                Ok(_) => {
+                                    tracing::warn!("dropping oversized RemotePointer frame");
+                                }
+                                Err(e) => {
+                                    tracing::warn!("dropping unencodable RemotePointer frame: {e}");
+                                }
+                            }
+                        }
+                        tokio::time::sleep(REMOTE_POINTER_FRAME_INTERVAL).await;
+                    } else {
+                        tokio::select! {
+                            _ = outbox.notified() => {}
+                            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                        }
+                    }
+                }
+            });
+        }
 
         tokio::spawn(async move {
             // Engine-managed sessions wait for `install_session` activation, which happens only
@@ -402,6 +560,13 @@ impl ActiveSession {
                 AUTO_RTT_PROBE_INTERVAL,
             );
             rtt_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut remote_rate = RemoteRateWindow::new(Instant::now());
+            let mut last_denied_audit = Instant::now()
+                .checked_sub(REMOTE_DENIED_AUDIT_INTERVAL)
+                .unwrap_or_else(Instant::now);
+            let mut last_pointer_activity_event = Instant::now()
+                .checked_sub(REMOTE_POINTER_ACTIVITY_EVENT_INTERVAL)
+                .unwrap_or_else(Instant::now);
             loop {
                 if superseded.load(Ordering::SeqCst) {
                     break;
@@ -479,6 +644,13 @@ impl ActiveSession {
                                 .filter(|v| !v.trim().is_empty() && v.len() <= 32);
                             let mode = *speed_mode.read().unwrap_or_else(|e| e.into_inner());
                             peer_supports_speed.store(h.supports_speed_control, Ordering::SeqCst);
+                            peer_supports_remote
+                                .store(h.supports_remote_control, Ordering::SeqCst);
+                            *peer_remote_caps.write().unwrap() = if h.supports_remote_control {
+                                h.remote_control_caps
+                            } else {
+                                None
+                            };
                             let before = rate.effective_limit();
                             let _ = rate.update_local_mode(mode);
                             let (eff, src) = rate.apply_peer_limits(h.max_rx_bps);
@@ -490,7 +662,13 @@ impl ActiveSession {
                                 });
                             }
                             if !hello_sent.swap(true, Ordering::SeqCst) {
-                                let reply = build_hello_msg("", DeviceKind::Other, 0, mode);
+                                let reply = build_hello_msg(
+                                    "",
+                                    DeviceKind::Other,
+                                    0,
+                                    mode,
+                                    remote.capabilities(),
+                                );
                                 if let Ok(p) = encode_cbor(&reply) {
                                     if p.len() <= MAX_FRAME_PAYLOAD_LEN {
                                         let _ = writer
@@ -518,6 +696,9 @@ impl ActiveSession {
                                             .await;
                                     }
                                 }
+                            }
+                            if h.supports_remote_control {
+                                session_ref.push_local_remote_grant(None).await;
                             }
                         }
                     }
@@ -760,10 +941,205 @@ impl ActiveSession {
                             }
                         }
                     }
+                    FrameType::RemoteGrant => {
+                        if let Ok(mut grant) = decode_cbor::<RemoteGrantMsg>(&frame.payload) {
+                            grant.reason = grant.reason.map(|r| truncate_control_detail(&r));
+                            let previous = peer_remote_grant
+                                .read()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
+                            *peer_remote_grant.write().unwrap() = Some(grant.clone());
+                            let should_emit = grant.allowed
+                                || grant.session_active
+                                || previous.as_ref().is_some_and(|p| p.allowed || p.session_active || p.scopes != grant.scopes);
+                            if should_emit {
+                                let _ = events.send(NodeEvent::RemoteGrantChanged {
+                                    peer_device_id: peer_device_id.clone(),
+                                    local_grant: false,
+                                    allowed: grant.allowed,
+                                    scopes: grant.scopes,
+                                    session_active: grant.session_active,
+                                    reason: grant.reason,
+                                });
+                            }
+                        }
+                    }
+                    FrameType::RemoteAck => {
+                        if let Ok(ack) = decode_cbor::<RemoteAckMsg>(&frame.payload) {
+                            if let Some(tx) =
+                                session_ref.remote_ack_waiters.lock().await.remove(&ack.cmd_id)
+                            {
+                                let _ = tx.send(ack);
+                            }
+                        }
+                    }
+                    FrameType::RemoteCmd => {
+                        if let Ok(msg) = decode_cbor::<RemoteCmdMsg>(&frame.payload) {
+                            let now = Instant::now();
+                            let mut decision = "allow";
+                            let ack = if !remote_rate.allow_cmd(now) {
+                                decision = "rate_limited";
+                                RemoteAckMsg {
+                                    cmd_id: msg.cmd_id,
+                                    ok: false,
+                                    error_code: Some(RemoteErrorCode::RateLimited),
+                                }
+                            } else {
+                                let exec = remote.executor();
+                                let caps = exec.capabilities();
+                                let scope = msg.cmd.required_scope();
+                                let gate = remote.exec_guard().await;
+                                let result: Result<(), RemoteErrorCode> =
+                                    if !peer_supports_remote.load(Ordering::SeqCst) {
+                                        decision = "deny";
+                                        Err(RemoteErrorCode::NotSupported)
+                                    } else {
+                                        match check_remote_authorization(
+                                            &db,
+                                            &peer_device_id,
+                                            remote.is_enabled(),
+                                            scope,
+                                        ) {
+                                            Err(code) => {
+                                                decision = "deny";
+                                                Err(code)
+                                            }
+                                            Ok(()) if !scope_supported_by_caps(caps, scope) => {
+                                                Err(RemoteErrorCode::NotSupported)
+                                            }
+                                            Ok(()) => {
+                                                let exec2 = exec.clone();
+                                                match tokio::task::spawn_blocking(move || {
+                                                    exec2.execute_cmd(msg.cmd)
+                                                })
+                                                .await
+                                                {
+                                                    Ok(r) => r,
+                                                    Err(e) => {
+                                                        tracing::warn!(
+                                                            "remote command worker failed: {e}"
+                                                        );
+                                                        Err(RemoteErrorCode::PlatformError)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    };
+                                drop(gate);
+                                match result {
+                                    Ok(()) => RemoteAckMsg {
+                                        cmd_id: msg.cmd_id,
+                                        ok: true,
+                                        error_code: None,
+                                    },
+                                    Err(code) => RemoteAckMsg {
+                                        cmd_id: msg.cmd_id,
+                                        ok: false,
+                                        error_code: Some(code),
+                                    },
+                                }
+                            };
+                            let outcome = ack.error_code.map(|c| c.as_str()).unwrap_or("ok");
+                            if decision != "rate_limited" {
+                                let audit_allowed = decision == "allow"
+                                    || now.duration_since(last_denied_audit)
+                                        >= REMOTE_DENIED_AUDIT_INTERVAL;
+                                if audit_allowed {
+                                    audit_remote_event(
+                                        &db,
+                                        &peer_device_id,
+                                        "remote_cmd",
+                                        Some(msg.cmd.as_str()),
+                                        decision,
+                                        outcome,
+                                    );
+                                    if decision != "allow" {
+                                        last_denied_audit = now;
+                                    }
+                                }
+                                let _ = events.send(NodeEvent::RemoteControlActivity {
+                                    peer_device_id: peer_device_id.clone(),
+                                    command: msg.cmd.as_str().to_string(),
+                                    ok: ack.ok,
+                                });
+                            }
+                            if peer_supports_remote.load(Ordering::SeqCst) {
+                                if let Ok(p) = encode_cbor(&ack) {
+                                    if p.len() <= MAX_FRAME_PAYLOAD_LEN {
+                                        match tokio::time::timeout(
+                                            REMOTE_ACK_QUEUE_TIMEOUT,
+                                            writer
+                                                .send_ctrl(Frame::new(FrameType::RemoteAck, 0, p)),
+                                        )
+                                        .await
+                                        {
+                                            Ok(Ok(())) => {}
+                                            Ok(Err(e)) => {
+                                                tracing::debug!("RemoteAck enqueue failed: {e}");
+                                            }
+                                            Err(_) => {
+                                                tracing::warn!(
+                                                    "dropping RemoteAck: control lane backpressure"
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    FrameType::RemotePointer => {
+                        if let Ok(raw) = decode_cbor::<RemotePointerMsg>(&frame.payload) {
+                            let msg = raw.clamped();
+                            let now = Instant::now();
+                            if !remote_rate.allow_pointer(now) {
+                                // Over rate: pure movement is dropped; any button frame is dropped
+                                // too but held state is released to prevent stuck keys/buttons.
+                                if msg.button.is_some() {
+                                    remote.release_all_held();
+                                }
+                            } else {
+                                let is_button = msg.button.is_some();
+                                let gate = remote.exec_guard().await;
+                                let exec = remote.executor();
+                                let caps = exec.capabilities();
+                                let authorized = peer_supports_remote.load(Ordering::SeqCst)
+                                    && scope_supported_by_caps(caps, RemoteScope::Pointer)
+                                    && check_remote_authorization(
+                                        &db,
+                                        &peer_device_id,
+                                        remote.is_enabled(),
+                                        RemoteScope::Pointer,
+                                    )
+                                    .is_ok();
+                                if authorized {
+                                    let res = exec.apply_pointer(msg);
+                                    drop(gate);
+                                    if is_button
+                                        || now.duration_since(last_pointer_activity_event)
+                                            >= REMOTE_POINTER_ACTIVITY_EVENT_INTERVAL
+                                    {
+                                        let _ = events.send(NodeEvent::RemoteControlActivity {
+                                            peer_device_id: peer_device_id.clone(),
+                                            command: "pointer".to_string(),
+                                            ok: res.is_ok(),
+                                        });
+                                        last_pointer_activity_event = now;
+                                    }
+                                } else {
+                                    if is_button {
+                                        remote.release_all_held();
+                                    }
+                                    drop(gate);
+                                }
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
 
+            session_ref.on_remote_session_teardown("session_ended").await;
             // Preserve all incomplete `.part` + `.resume` files on disconnect for seamless resume!
             for (stream_id, st) in incoming_streams.drain() {
                 if let Err(e) = st.sink.abort(true).await {
@@ -845,7 +1221,13 @@ impl ActiveSession {
             return;
         }
         let mode = *self.speed_mode.read().unwrap_or_else(|e| e.into_inner());
-        let msg = build_hello_msg(device_name, device_kind, listen_port, mode);
+        let msg = build_hello_msg(
+            device_name,
+            device_kind,
+            listen_port,
+            mode,
+            self.remote.capabilities(),
+        );
         if let Ok(p) = encode_cbor(&msg) {
             if p.len() <= MAX_FRAME_PAYLOAD_LEN {
                 let _ = self
@@ -890,6 +1272,251 @@ impl ActiveSession {
         self.rate.effective_limit()
     }
 
+    /// Capabilities advertised by the connected peer, or `None` if unsupported/offline.
+    pub fn peer_remote_caps(&self) -> Option<RemoteControlCaps> {
+        if self.closed.load(Ordering::SeqCst) || !self.peer_supports_remote.load(Ordering::SeqCst)
+        {
+            return None;
+        }
+        *self.peer_remote_caps.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Latest grant the peer sent to this device (authorizing outbound remote control).
+    pub fn peer_remote_grant(&self) -> Option<RemoteGrantMsg> {
+        if self.closed.load(Ordering::SeqCst) {
+            return None;
+        }
+        self.peer_remote_grant
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Whether this session currently grants the peer active inbound remote control.
+    pub fn local_remote_session_active(&self) -> bool {
+        !self.closed.load(Ordering::SeqCst) && self.remote_session_granted.load(Ordering::SeqCst)
+    }
+
+    fn compute_local_remote_grant(&self, reason: Option<String>) -> RemoteGrantMsg {
+        let caps = self.remote.capabilities();
+        let session_alive = !self.closed.load(Ordering::SeqCst)
+            && !self.superseded.load(Ordering::SeqCst)
+            && !self.terminated.load(Ordering::SeqCst);
+        let scopes: Vec<RemoteScope> = match self.db.get_paired_device(&self.peer_device_id) {
+            Ok(Some(rec))
+                if !rec.revoked
+                    && rec.remote_control_allowed
+                    && self.remote.is_enabled()
+                    && session_alive =>
+            {
+                rec.remote_control_scopes
+                    .into_iter()
+                    .filter(|s| scope_supported_by_caps(caps, *s))
+                    .collect()
+            }
+            Ok(_) => Vec::new(),
+            Err(e) => {
+                tracing::warn!(
+                    peer = %self.peer_device_id,
+                    "remote grant policy lookup failed: {e}"
+                );
+                Vec::new()
+            }
+        };
+        let allowed = !scopes.is_empty();
+        RemoteGrantMsg {
+            allowed,
+            scopes: if allowed { scopes } else { Vec::new() },
+            session_active: allowed,
+            reason,
+        }
+    }
+
+    /// Recomputes the local grant from live DB policy/runtime switch and pushes it to the peer.
+    /// Never emits `0x41` to a peer that did not advertise `supports_remote_control`.
+    pub async fn push_local_remote_grant(&self, reason: Option<String>) -> Option<RemoteGrantMsg> {
+        if !self.peer_supports_remote.load(Ordering::SeqCst) {
+            return None;
+        }
+        let grant = self.compute_local_remote_grant(reason);
+        let active = grant.allowed && grant.session_active;
+        let was_active = self.remote_session_granted.swap(active, Ordering::SeqCst);
+        if !was_active && active {
+            audit_remote_event(
+                &self.db,
+                &self.peer_device_id,
+                "remote_session_start",
+                Some("granted"),
+                "allow",
+                "active",
+            );
+        } else if was_active && !active {
+            audit_remote_event(
+                &self.db,
+                &self.peer_device_id,
+                "remote_session_end",
+                Some("revoked"),
+                "deny",
+                "ended",
+            );
+        }
+        if let Ok(p) = encode_cbor(&grant) {
+            if p.len() <= MAX_FRAME_PAYLOAD_LEN {
+                match tokio::time::timeout(
+                    REMOTE_GRANT_QUEUE_TIMEOUT,
+                    self.writer
+                        .send_ctrl(Frame::new(FrameType::RemoteGrant, 0, p)),
+                )
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        tracing::debug!(peer = %self.peer_device_id, "RemoteGrant enqueue failed: {e}");
+                    }
+                    Err(_) => {
+                        tracing::warn!(peer = %self.peer_device_id, "RemoteGrant enqueue timed out");
+                    }
+                }
+            }
+        }
+        if active || was_active {
+            let _ = self.events.send(NodeEvent::RemoteGrantChanged {
+                peer_device_id: self.peer_device_id.clone(),
+                local_grant: true,
+                allowed: grant.allowed,
+                scopes: grant.scopes.clone(),
+                session_active: grant.session_active,
+                reason: grant.reason.clone(),
+            });
+        }
+        Some(grant)
+    }
+
+    async fn on_remote_session_teardown(&self, reason: &str) {
+        self.remote_pointer.close();
+        let was_active = self.remote_session_granted.swap(false, Ordering::SeqCst);
+        if self.peer_supports_remote.load(Ordering::SeqCst) {
+            let grant = RemoteGrantMsg {
+                allowed: false,
+                scopes: Vec::new(),
+                session_active: false,
+                reason: Some(reason.to_string()),
+            };
+            if let Ok(p) = encode_cbor(&grant) {
+                if p.len() <= MAX_FRAME_PAYLOAD_LEN {
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(100),
+                        self.writer
+                            .send_ctrl(Frame::new(FrameType::RemoteGrant, 0, p)),
+                    )
+                    .await;
+                }
+            }
+            if was_active {
+                let _ = self.events.send(NodeEvent::RemoteGrantChanged {
+                    peer_device_id: self.peer_device_id.clone(),
+                    local_grant: true,
+                    allowed: false,
+                    scopes: Vec::new(),
+                    session_active: false,
+                    reason: Some(reason.to_string()),
+                });
+            }
+        }
+        self.remote_ack_waiters.lock().await.clear();
+        self.remote.release_all_held();
+        if was_active {
+            audit_remote_event(
+                &self.db,
+                &self.peer_device_id,
+                "remote_session_end",
+                Some(reason),
+                "allow",
+                "ended",
+            );
+        }
+    }
+
+    /// Sends a whitelisted remote command and waits for the peer's `RemoteAck`.
+    pub async fn send_remote_cmd(&self, cmd: RemoteCommand) -> Result<RemoteAckMsg, CoreError> {
+        if self.closed.load(Ordering::SeqCst)
+            || !self.peer_supports_remote.load(Ordering::SeqCst)
+        {
+            return Err(CoreError::RemoteNotSupported);
+        }
+        let caps = *self
+            .peer_remote_caps
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if !caps_support_scope(caps, cmd.required_scope()) {
+            return Err(CoreError::RemoteNotSupported);
+        }
+        let cmd_id = self.next_remote_cmd_id.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = oneshot::channel();
+        self.remote_ack_waiters.lock().await.insert(cmd_id, tx);
+        let payload = match encode_cbor(&RemoteCmdMsg { cmd_id, cmd }) {
+            Ok(p) => p,
+            Err(e) => {
+                self.remote_ack_waiters.lock().await.remove(&cmd_id);
+                return Err(e.into());
+            }
+        };
+        if payload.len() > MAX_FRAME_PAYLOAD_LEN {
+            self.remote_ack_waiters.lock().await.remove(&cmd_id);
+            return Err(CoreError::InvalidArgument(
+                "RemoteCmd frame exceeds payload limit".into(),
+            ));
+        }
+        let deadline = Instant::now() + REMOTE_CMD_ACK_TIMEOUT;
+        match tokio::time::timeout(
+            REMOTE_CMD_ACK_TIMEOUT,
+            self.writer
+                .send_ctrl(Frame::new(FrameType::RemoteCmd, 0, payload)),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                self.remote_ack_waiters.lock().await.remove(&cmd_id);
+                return Err(e);
+            }
+            Err(_) => {
+                self.remote_ack_waiters.lock().await.remove(&cmd_id);
+                return Err(CoreError::Timeout);
+            }
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(remaining, rx).await {
+            Ok(Ok(ack)) => Ok(ack),
+            Ok(Err(_)) => {
+                self.remote_ack_waiters.lock().await.remove(&cmd_id);
+                Err(CoreError::SessionClosed)
+            }
+            Err(_) => {
+                self.remote_ack_waiters.lock().await.remove(&cmd_id);
+                Err(CoreError::Timeout)
+            }
+        }
+    }
+
+    /// Queues a relative pointer event. Pure movement is coalesced; button actions are queued
+    /// separately. Rejects peers that do not advertise the remote pointer capability.
+    pub async fn send_remote_pointer(&self, event: RemotePointerMsg) -> Result<(), CoreError> {
+        if self.closed.load(Ordering::SeqCst)
+            || !self.peer_supports_remote.load(Ordering::SeqCst)
+        {
+            return Err(CoreError::RemoteNotSupported);
+        }
+        let caps = *self
+            .peer_remote_caps
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if !caps_support_scope(caps, RemoteScope::Pointer) {
+            return Err(CoreError::RemoteNotSupported);
+        }
+        self.remote_pointer.enqueue_event(event)
+    }
+
     pub async fn force_rekey(&self) -> Result<(), CoreError> {
         self.writer
             .send_ctrl(Frame::new(FrameType::Rekey, 0, Vec::new()))
@@ -905,12 +1532,16 @@ impl ActiveSession {
         )
         .await;
         self.closed.store(true, Ordering::SeqCst);
+        self.remote_pointer.close();
+        self.remote.release_all_held();
     }
 
     /// Marks this session as replaced by a newer session so it closes immediately without emitting `PeerDisconnected`.
     pub async fn mark_superseded_and_close(&self) {
         self.superseded.store(true, Ordering::SeqCst);
         self.closed.store(true, Ordering::SeqCst);
+        self.remote_pointer.close();
+        self.remote.release_all_held();
         self.superseded_notify.notify_waiters();
         self.close_gracefully().await;
     }
@@ -2842,6 +3473,27 @@ async fn send_cancel(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_rate_window_limits_commands_and_pointer_frames() {
+        let t0 = Instant::now();
+        let mut lim = RemoteRateWindow::new(t0);
+        for i in 0..REMOTE_CMD_RATE_LIMIT_PER_SEC {
+            assert!(lim.allow_cmd(t0 + Duration::from_millis(i as u64)), "cmd {i}");
+        }
+        assert!(!lim.allow_cmd(t0 + Duration::from_millis(500)));
+        for i in 0..REMOTE_POINTER_RATE_LIMIT_PER_SEC {
+            assert!(
+                lim.allow_pointer(t0 + Duration::from_millis(i as u64)),
+                "pointer {i}"
+            );
+        }
+        assert!(!lim.allow_pointer(t0 + Duration::from_millis(900)));
+        // New one-second window resets both counters.
+        let t1 = t0 + Duration::from_secs(1);
+        assert!(lim.allow_cmd(t1));
+        assert!(lim.allow_pointer(t1));
+    }
 
     #[test]
     fn truncate_control_detail_bounds_oversized_messages() {

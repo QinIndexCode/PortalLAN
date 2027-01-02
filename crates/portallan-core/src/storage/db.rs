@@ -1,4 +1,4 @@
-use portallan_proto::message::{DeviceKind, ReceiveDestination, TransferSource};
+use portallan_proto::message::{DeviceKind, ReceiveDestination, RemoteScope, TransferSource};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -55,6 +55,9 @@ pub struct PairedDeviceRecord {
     pub agent_send_allowed: bool,
     pub revoked: bool,
     pub paired_at_unix: i64,
+    pub remote_control_allowed: bool,
+    /// Known scopes only; unknown/corrupt DB tokens are dropped fail-closed on read.
+    pub remote_control_scopes: Vec<RemoteScope>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,7 +144,9 @@ impl StateDb {
                 receive_policy TEXT NOT NULL DEFAULT 'auto',
                 agent_send_allowed INTEGER NOT NULL DEFAULT 0,
                 revoked INTEGER NOT NULL DEFAULT 0,
-                paired_at_unix INTEGER NOT NULL
+                paired_at_unix INTEGER NOT NULL,
+                remote_control_allowed INTEGER NOT NULL DEFAULT 0,
+                remote_control_scopes TEXT NOT NULL DEFAULT ''
             );
             CREATE TABLE IF NOT EXISTS transfer_history (
                 id TEXT PRIMARY KEY,
@@ -187,7 +192,51 @@ impl StateDb {
                 outcome TEXT NOT NULL
             );
             ",
+        )?;
+        // Idempotent migrations for databases created before remote control existed.
+        ensure_column(
+            &conn,
+            "paired_devices",
+            "remote_control_allowed",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        ensure_column(
+            &conn,
+            "paired_devices",
+            "remote_control_scopes",
+            "TEXT NOT NULL DEFAULT ''",
+        )?;
+        Ok(())
+    }
+
+    /// Clears every paired device's remote-control permission (emergency stop / fail-safe).
+    /// Returns the number of rows that changed.
+    pub fn clear_all_remote_control(&self) -> Result<usize, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE paired_devices
+             SET remote_control_allowed = 0, remote_control_scopes = ''
+             WHERE remote_control_allowed != 0 OR remote_control_scopes != ''",
+            [],
         )
+    }
+
+    /// Persists the remote-control policy for a paired device. Unknown scopes are never stored.
+    pub fn set_remote_control_policy(
+        &self,
+        device_id: &str,
+        allowed: bool,
+        scopes: &[RemoteScope],
+    ) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        let canonical = encode_remote_scopes(scopes);
+        conn.execute(
+            "UPDATE paired_devices
+             SET remote_control_allowed = ?2, remote_control_scopes = ?3
+             WHERE device_id = ?1",
+            params![device_id, allowed as i64, canonical],
+        )?;
+        Ok(())
     }
 
     pub fn upsert_paired_device(&self, rec: &PairedDeviceRecord) -> Result<(), rusqlite::Error> {
@@ -196,8 +245,9 @@ impl StateDb {
         conn.execute(
             "INSERT INTO paired_devices (
                 device_id, static_pk, alias, device_kind, last_addr, last_seen_unix,
-                receive_policy, agent_send_allowed, revoked, paired_at_unix
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                receive_policy, agent_send_allowed, revoked, paired_at_unix,
+                remote_control_allowed, remote_control_scopes
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
             ON CONFLICT(device_id) DO UPDATE SET
                 static_pk = excluded.static_pk,
                 alias = excluded.alias,
@@ -206,6 +256,8 @@ impl StateDb {
                 last_seen_unix = excluded.last_seen_unix,
                 receive_policy = CASE WHEN paired_devices.revoked = 1 THEN excluded.receive_policy ELSE paired_devices.receive_policy END,
                 agent_send_allowed = CASE WHEN paired_devices.revoked = 1 THEN excluded.agent_send_allowed ELSE paired_devices.agent_send_allowed END,
+                remote_control_allowed = CASE WHEN paired_devices.revoked = 1 THEN excluded.remote_control_allowed ELSE paired_devices.remote_control_allowed END,
+                remote_control_scopes = CASE WHEN paired_devices.revoked = 1 THEN excluded.remote_control_scopes ELSE paired_devices.remote_control_scopes END,
                 revoked = excluded.revoked",
             params![
                 rec.device_id,
@@ -218,6 +270,8 @@ impl StateDb {
                 rec.agent_send_allowed as i64,
                 rec.revoked as i64,
                 rec.paired_at_unix,
+                rec.remote_control_allowed as i64,
+                encode_remote_scopes(&rec.remote_control_scopes),
             ],
         )?;
         Ok(())
@@ -230,7 +284,8 @@ impl StateDb {
         let conn = self.conn.lock().unwrap();
         conn.query_row(
             "SELECT device_id, static_pk, alias, device_kind, last_addr, last_seen_unix,
-                    receive_policy, agent_send_allowed, revoked, paired_at_unix
+                    receive_policy, agent_send_allowed, revoked, paired_at_unix,
+                    remote_control_allowed, remote_control_scopes
              FROM paired_devices WHERE device_id = ?1",
             params![device_id],
             row_to_paired_device,
@@ -242,7 +297,8 @@ impl StateDb {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT device_id, static_pk, alias, device_kind, last_addr, last_seen_unix,
-                    receive_policy, agent_send_allowed, revoked, paired_at_unix
+                    receive_policy, agent_send_allowed, revoked, paired_at_unix,
+                    remote_control_allowed, remote_control_scopes
              FROM paired_devices WHERE revoked = 0 ORDER BY last_seen_unix DESC",
         )?;
         let rows = stmt.query_map([], row_to_paired_device)?;
@@ -687,6 +743,7 @@ fn row_to_paired_device(r: &rusqlite::Row<'_>) -> rusqlite::Result<PairedDeviceR
         _ => DeviceKind::Other,
     };
     let pol_s: String = r.get(6)?;
+    let scopes_raw: String = r.get(11)?;
     Ok(PairedDeviceRecord {
         device_id: r.get(0)?,
         static_pk,
@@ -698,5 +755,132 @@ fn row_to_paired_device(r: &rusqlite::Row<'_>) -> rusqlite::Result<PairedDeviceR
         agent_send_allowed: r.get::<_, i64>(7)? != 0,
         revoked: r.get::<_, i64>(8)? != 0,
         paired_at_unix: r.get(9)?,
+        remote_control_allowed: r.get::<_, i64>(10)? != 0,
+        remote_control_scopes: decode_remote_scopes(&scopes_raw),
     })
+}
+
+fn ensure_column(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    ddl: &str,
+) -> Result<(), rusqlite::Error> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let names: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+    if !names.iter().any(|n| n == column) {
+        conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {ddl};"))?;
+    }
+    Ok(())
+}
+
+/// Canonicalizes scopes into known, de-duplicated comma-separated tokens.
+fn encode_remote_scopes(scopes: &[RemoteScope]) -> String {
+    RemoteScope::all()
+        .into_iter()
+        .filter(|s| scopes.contains(s))
+        .map(RemoteScope::as_str)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Parses persisted scopes fail-closed: unknown tokens are ignored.
+fn decode_remote_scopes(raw: &str) -> Vec<RemoteScope> {
+    let parsed: Vec<RemoteScope> = raw
+        .split(',')
+        .filter_map(RemoteScope::parse_strict)
+        .collect();
+    RemoteScope::all()
+        .into_iter()
+        .filter(|s| parsed.contains(s))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn legacy_db(path: &Path) {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE paired_devices (
+                device_id TEXT PRIMARY KEY,
+                static_pk BLOB NOT NULL,
+                alias TEXT NOT NULL,
+                device_kind TEXT NOT NULL,
+                last_addr TEXT,
+                last_seen_unix INTEGER NOT NULL,
+                receive_policy TEXT NOT NULL DEFAULT 'auto',
+                agent_send_allowed INTEGER NOT NULL DEFAULT 0,
+                revoked INTEGER NOT NULL DEFAULT 0,
+                paired_at_unix INTEGER NOT NULL
+            );
+            INSERT INTO paired_devices VALUES ('dev1', zeroblob(32), 'old', 'windows', NULL, 1, 'auto', 1, 0, 1);",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn migration_defaults_remote_control_off_and_unknown_scopes_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        legacy_db(&path);
+        let db = StateDb::open(&path).unwrap();
+        let rec = db.get_paired_device("dev1").unwrap().unwrap();
+        assert!(!rec.remote_control_allowed);
+        assert!(rec.remote_control_scopes.is_empty());
+
+        // Corrupt scope tokens and unknown text must be dropped; known scopes survive.
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE paired_devices SET remote_control_scopes = 'media,shell,bogus,power,media' WHERE device_id = 'dev1'",
+                [],
+            )
+            .unwrap();
+        }
+        let rec = db.get_paired_device("dev1").unwrap().unwrap();
+        assert_eq!(
+            rec.remote_control_scopes,
+            vec![RemoteScope::Media, RemoteScope::Power]
+        );
+
+        db.set_remote_control_policy(
+            "dev1",
+            true,
+            &[RemoteScope::Pointer, RemoteScope::Media, RemoteScope::Media],
+        )
+        .unwrap();
+        let rec = db.get_paired_device("dev1").unwrap().unwrap();
+        assert!(rec.remote_control_allowed);
+        assert_eq!(
+            rec.remote_control_scopes,
+            vec![RemoteScope::Media, RemoteScope::Pointer]
+        );
+        let listed = db.list_paired_devices().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].remote_control_allowed);
+
+        let changed = db.clear_all_remote_control().unwrap();
+        assert_eq!(changed, 1);
+        let rec = db.get_paired_device("dev1").unwrap().unwrap();
+        assert!(!rec.remote_control_allowed);
+        assert!(rec.remote_control_scopes.is_empty());
+        assert_eq!(db.clear_all_remote_control().unwrap(), 0);
+    }
+
+    #[test]
+    fn migration_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        legacy_db(&path);
+        let _db = StateDb::open(&path).unwrap();
+        drop(_db);
+        let db = StateDb::open(&path).unwrap();
+        let rec = db.get_paired_device("dev1").unwrap().unwrap();
+        assert!(!rec.remote_control_allowed);
+    }
 }

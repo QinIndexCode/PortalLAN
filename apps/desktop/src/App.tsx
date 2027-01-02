@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { emit, listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { AlertTriangle, QrCode, Settings, Sun, Moon, Link2, X, Minus, MonitorSmartphone, Smartphone } from "lucide-react";
+import { AlertTriangle, QrCode, Settings, Sun, Moon, Link2, X, Minus, MonitorSmartphone, Smartphone, Gamepad2, CircleStop } from "lucide-react";
 import { api } from "./lib/api";
 import { useI18n } from "./i18n";
 import type {
@@ -671,6 +671,39 @@ export default function App() {
       </header>
 
       <main className="scroll-area flex-1 space-y-3.5 p-4">
+        {devices.some((d) => d.online && d.remote_session_active) && (
+          <div
+            role="alert"
+            className="flex items-center justify-between gap-2 rounded-[10px] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-2"
+          >
+            <div className="flex min-w-0 items-center gap-2">
+              <Gamepad2 size={14} strokeWidth={1.7} style={{ color: "var(--led-error)" }} />
+              <span className="truncate text-[12px] font-medium text-[var(--ink-primary)]">
+                {t("remote.activeBanner", {
+                  alias: devices
+                    .filter((d) => d.online && d.remote_session_active)
+                    .map((d) => d.alias)
+                    .join(", "),
+                })}
+              </span>
+            </div>
+            <button
+              onClick={async () => {
+                try {
+                  await api.emergencyStopRemoteControl();
+                  showNotice(t("remote.stopped"));
+                  refresh();
+                } catch (e) {
+                  showNotice(t("app.noticeActionFailed", { err: String(e) }), true);
+                }
+              }}
+              className="pl-press flex shrink-0 items-center gap-1.5 rounded-[7px] border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--ink-primary)] hover:bg-[var(--bg-tint)]"
+            >
+              <CircleStop size={12} strokeWidth={1.7} style={{ color: "var(--led-error)" }} />
+              {t("remote.disconnectNow")}
+            </button>
+          </div>
+        )}
         <div className="flex gap-2">
           <button
             onClick={togglePairQr}
@@ -1087,6 +1120,14 @@ export default function App() {
                   onToggleAgent={async () => {
                     try {
                       await api.setAgentSendAllowed(dev.device_id, !dev.agent_send_allowed);
+                      refresh();
+                    } catch (e) {
+                      showNotice(t("app.noticeActionFailed", { err: String(e) }), true);
+                    }
+                  }}
+                  onToggleRemote={async () => {
+                    try {
+                      await api.setPeerRemoteControl(dev.device_id, !dev.remote_control_allowed);
                       refresh();
                     } catch (e) {
                       showNotice(t("app.noticeActionFailed", { err: String(e) }), true);

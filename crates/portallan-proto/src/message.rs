@@ -67,6 +67,263 @@ pub struct HelloMsg {
     /// Old peers omit this field, so updates are never sent to them.
     #[serde(default)]
     pub supports_speed_control: bool,
+    /// Whether this peer understands remote control frames (`0x41..=0x44`).
+    /// Old peers omit this field, so remote frames are never sent to them.
+    #[serde(default)]
+    pub supports_remote_control: bool,
+    /// Advertised remote-control capabilities; `None` when unsupported or omitted.
+    #[serde(default)]
+    pub remote_control_caps: Option<RemoteControlCaps>,
+}
+
+/// Capability flags advertised in `HelloMsg.remote_control_caps`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RemoteControlCaps {
+    #[serde(default)]
+    pub media: bool,
+    #[serde(default)]
+    pub presentation: bool,
+    #[serde(default)]
+    pub power: bool,
+    #[serde(default)]
+    pub pointer: bool,
+    #[serde(default)]
+    pub text_input: bool,
+}
+
+impl RemoteControlCaps {
+    pub fn all() -> Self {
+        Self {
+            media: true,
+            presentation: true,
+            power: true,
+            pointer: true,
+            text_input: false,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        !(self.media || self.presentation || self.power || self.pointer || self.text_input)
+    }
+}
+
+/// Remote-control permission scopes granted to a paired peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteScope {
+    Media,
+    Presentation,
+    Power,
+    Pointer,
+}
+
+impl RemoteScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Media => "media",
+            Self::Presentation => "presentation",
+            Self::Power => "power",
+            Self::Pointer => "pointer",
+        }
+    }
+
+    /// Strict parser for persisted scope tokens. Unknown values fail closed (`None`).
+    pub fn parse_strict(value: &str) -> Option<Self> {
+        match value.trim() {
+            "media" => Some(Self::Media),
+            "presentation" => Some(Self::Presentation),
+            "power" => Some(Self::Power),
+            "pointer" => Some(Self::Pointer),
+            _ => None,
+        }
+    }
+
+    pub fn all() -> [Self; 4] {
+        [Self::Media, Self::Presentation, Self::Power, Self::Pointer]
+    }
+}
+
+/// Whitelisted remote commands. Unknown strings are rejected at every boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteCommand {
+    MediaPlayPause,
+    MediaNext,
+    MediaPrev,
+    VolumeMute,
+    VolumeUp,
+    VolumeDown,
+    SlidePrev,
+    SlideNext,
+    KeyEsc,
+    KeySpace,
+    KeyEnter,
+    KeyFullscreen,
+    ScreenOff,
+    LockWorkStation,
+}
+
+impl RemoteCommand {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::MediaPlayPause => "media_play_pause",
+            Self::MediaNext => "media_next",
+            Self::MediaPrev => "media_prev",
+            Self::VolumeMute => "volume_mute",
+            Self::VolumeUp => "volume_up",
+            Self::VolumeDown => "volume_down",
+            Self::SlidePrev => "slide_prev",
+            Self::SlideNext => "slide_next",
+            Self::KeyEsc => "key_esc",
+            Self::KeySpace => "key_space",
+            Self::KeyEnter => "key_enter",
+            Self::KeyFullscreen => "key_fullscreen",
+            Self::ScreenOff => "screen_off",
+            Self::LockWorkStation => "lock_work_station",
+        }
+    }
+
+    pub fn parse_strict(value: &str) -> Option<Self> {
+        match value.trim() {
+            "media_play_pause" => Some(Self::MediaPlayPause),
+            "media_next" => Some(Self::MediaNext),
+            "media_prev" => Some(Self::MediaPrev),
+            "volume_mute" => Some(Self::VolumeMute),
+            "volume_up" => Some(Self::VolumeUp),
+            "volume_down" => Some(Self::VolumeDown),
+            "slide_prev" => Some(Self::SlidePrev),
+            "slide_next" => Some(Self::SlideNext),
+            "key_esc" => Some(Self::KeyEsc),
+            "key_space" => Some(Self::KeySpace),
+            "key_enter" => Some(Self::KeyEnter),
+            "key_fullscreen" => Some(Self::KeyFullscreen),
+            "screen_off" => Some(Self::ScreenOff),
+            "lock_work_station" => Some(Self::LockWorkStation),
+            _ => None,
+        }
+    }
+
+    /// Scope required to execute this command.
+    pub fn required_scope(self) -> RemoteScope {
+        match self {
+            Self::MediaPlayPause
+            | Self::MediaNext
+            | Self::MediaPrev
+            | Self::VolumeMute
+            | Self::VolumeUp
+            | Self::VolumeDown => RemoteScope::Media,
+            Self::SlidePrev | Self::SlideNext | Self::KeyEsc | Self::KeySpace | Self::KeyEnter
+            | Self::KeyFullscreen => RemoteScope::Presentation,
+            Self::ScreenOff | Self::LockWorkStation => RemoteScope::Power,
+        }
+    }
+
+    pub fn is_high_risk(self) -> bool {
+        matches!(self, Self::ScreenOff | Self::LockWorkStation)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PointerButtonAction {
+    LeftDown,
+    LeftUp,
+    LeftClick,
+    RightClick,
+    MiddleClick,
+    ReleaseAll,
+}
+
+impl PointerButtonAction {
+    pub fn parse_strict(value: &str) -> Option<Self> {
+        match value.trim() {
+            "left_down" => Some(Self::LeftDown),
+            "left_up" => Some(Self::LeftUp),
+            "left_click" => Some(Self::LeftClick),
+            "right_click" => Some(Self::RightClick),
+            "middle_click" => Some(Self::MiddleClick),
+            "release_all" => Some(Self::ReleaseAll),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteErrorCode {
+    NotSupported,
+    Unauthorized,
+    RateLimited,
+    UiPrivilegeBlocked,
+    PlatformError,
+    InvalidInput,
+}
+
+impl RemoteErrorCode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NotSupported => "not_supported",
+            Self::Unauthorized => "unauthorized",
+            Self::RateLimited => "rate_limited",
+            Self::UiPrivilegeBlocked => "ui_privilege_blocked",
+            Self::PlatformError => "platform_error",
+            Self::InvalidInput => "invalid_input",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteGrantMsg {
+    #[serde(default)]
+    pub allowed: bool,
+    #[serde(default)]
+    pub scopes: Vec<RemoteScope>,
+    #[serde(default)]
+    pub session_active: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteCmdMsg {
+    pub cmd_id: u64,
+    pub cmd: RemoteCommand,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemotePointerMsg {
+    pub seq: u32,
+    pub dx: i16,
+    pub dy: i16,
+    pub scroll_x: i16,
+    pub scroll_y: i16,
+    pub button: Option<PointerButtonAction>,
+}
+
+/// Maximum absolute per-frame relative pointer delta accepted from the wire.
+pub const MAX_REMOTE_POINTER_DELTA: i16 = 512;
+
+impl RemotePointerMsg {
+    /// Clamps `dx/dy/scroll_x/scroll_y` into `[-512, 512]` per field.
+    pub fn clamped(mut self) -> Self {
+        self.dx = self.dx.clamp(-MAX_REMOTE_POINTER_DELTA, MAX_REMOTE_POINTER_DELTA);
+        self.dy = self.dy.clamp(-MAX_REMOTE_POINTER_DELTA, MAX_REMOTE_POINTER_DELTA);
+        self.scroll_x = self
+            .scroll_x
+            .clamp(-MAX_REMOTE_POINTER_DELTA, MAX_REMOTE_POINTER_DELTA);
+        self.scroll_y = self
+            .scroll_y
+            .clamp(-MAX_REMOTE_POINTER_DELTA, MAX_REMOTE_POINTER_DELTA);
+        self
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteAckMsg {
+    pub cmd_id: u64,
+    pub ok: bool,
+    #[serde(default)]
+    pub error_code: Option<RemoteErrorCode>,
 }
 
 /// Custom speed limit floor (1 MiB/s).
@@ -367,6 +624,8 @@ mod tests {
         let decoded: HelloMsg = decode_cbor(&bytes).unwrap();
         assert_eq!(decoded.max_rx_bps, None);
         assert!(!decoded.supports_speed_control);
+        assert!(!decoded.supports_remote_control);
+        assert_eq!(decoded.remote_control_caps, None);
         assert_eq!(decoded.device_name, "old-peer");
     }
 
@@ -386,6 +645,8 @@ mod tests {
             app_version: Some("1.1.2".into()),
             max_rx_bps: Some(GENTLE_SPEED_BPS),
             supports_speed_control: true,
+            supports_remote_control: true,
+            remote_control_caps: Some(RemoteControlCaps::all()),
         };
         let round: HelloMsg = decode_cbor(&encode_cbor(&hello).unwrap()).unwrap();
         assert_eq!(round, hello);
@@ -416,5 +677,72 @@ mod tests {
         let custom = SpeedLimitMode::Custom { bps: 3_000_000 };
         let round: SpeedLimitMode = decode_cbor(&encode_cbor(&custom).unwrap()).unwrap();
         assert_eq!(round, custom);
+    }
+
+    #[test]
+    fn remote_control_messages_roundtrip_and_strict_parsers() {
+        let grant = RemoteGrantMsg {
+            allowed: true,
+            scopes: vec![RemoteScope::Media, RemoteScope::Pointer],
+            session_active: true,
+            reason: None,
+        };
+        let round: RemoteGrantMsg = decode_cbor(&encode_cbor(&grant).unwrap()).unwrap();
+        assert_eq!(round, grant);
+
+        for cmd in [
+            RemoteCommand::MediaPlayPause,
+            RemoteCommand::LockWorkStation,
+            RemoteCommand::KeyFullscreen,
+        ] {
+            assert_eq!(RemoteCommand::parse_strict(cmd.as_str()), Some(cmd));
+            let msg = RemoteCmdMsg { cmd_id: 7, cmd };
+            let round: RemoteCmdMsg = decode_cbor(&encode_cbor(&msg).unwrap()).unwrap();
+            assert_eq!(round, msg);
+        }
+        assert_eq!(RemoteCommand::parse_strict("shell"), None);
+
+        let ptr = RemotePointerMsg {
+            seq: 1,
+            dx: 10,
+            dy: -20,
+            scroll_x: 0,
+            scroll_y: 3,
+            button: Some(PointerButtonAction::LeftClick),
+        };
+        let round: RemotePointerMsg = decode_cbor(&encode_cbor(&ptr).unwrap()).unwrap();
+        assert_eq!(round, ptr);
+
+        let ack = RemoteAckMsg {
+            cmd_id: 7,
+            ok: false,
+            error_code: Some(RemoteErrorCode::UiPrivilegeBlocked),
+        };
+        let round: RemoteAckMsg = decode_cbor(&encode_cbor(&ack).unwrap()).unwrap();
+        assert_eq!(round, ack);
+
+        for scope in RemoteScope::all() {
+            assert_eq!(RemoteScope::parse_strict(scope.as_str()), Some(scope));
+        }
+        assert_eq!(RemoteScope::parse_strict("shell"), None);
+        assert_eq!(PointerButtonAction::parse_strict("left_click"), Some(PointerButtonAction::LeftClick));
+        assert_eq!(PointerButtonAction::parse_strict("unknown"), None);
+    }
+
+    #[test]
+    fn remote_pointer_clamps_extreme_deltas() {
+        let clamped = RemotePointerMsg {
+            seq: 9,
+            dx: i16::MAX,
+            dy: i16::MIN,
+            scroll_x: 999,
+            scroll_y: -999,
+            button: None,
+        }
+        .clamped();
+        assert_eq!(clamped.dx, 512);
+        assert_eq!(clamped.dy, -512);
+        assert_eq!(clamped.scroll_x, 512);
+        assert_eq!(clamped.scroll_y, -512);
     }
 }

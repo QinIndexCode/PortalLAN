@@ -82,6 +82,7 @@
     <string name="standby_subtitle">前台服务保持锁屏可达</string>
     <string name="battery_title">关闭电池优化指引</string>
     <string name="battery_subtitle">避免系统在息屏后冻结连接</string>
+    <string name="battery_subtitle_allowed">已允许后台无限制运行 · 点击管理</string>
     <string name="probe_title">立即探测已配对设备</string>
     <string name="probe_subtitle">仅在探测窗口按需持有组播锁</string>
 
@@ -174,4 +175,35 @@
     <string name="device_speed_cap_auto_val">智能 · ≤%1$s</string>
     <string name="toast_peer_speed_limit">%1$s 已将当前会话速率限制为 ≤%2$s</string>
     <string name="toast_peer_speed_limit_unlimited">%1$s 已解除当前会话速率限制</string>
+    <string name="remote_entry">遥控</string>
+    <string name="remote_title">遥控 · %1$s</string>
+    <string name="remote_need_allow">请在电脑端开启允许远控</string>
+    <string name="remote_section_media">媒体</string>
+    <string name="remote_section_presentation">演示</string>
+    <string name="remote_section_power">电源</string>
+    <string name="remote_media_prev">上一曲</string>
+    <string name="remote_media_play_pause">播放/暂停</string>
+    <string name="remote_media_next">下一曲</string>
+    <string name="remote_volume_mute">静音</string>
+    <string name="remote_volume_down">音量 −</string>
+    <string name="remote_volume_up">音量 +</string>
+    <string name="remote_slide_prev">上一页</string>
+    <string name="remote_slide_next">下一页</string>
+    <string name="remote_key_esc">Esc</string>
+    <string name="remote_key_space">空格</string>
+    <string name="remote_key_fullscreen">全屏 (F11)</string>
+    <string name="remote_power_screen_off">息屏</string>
+    <string name="remote_power_lock">锁屏</string>
+    <string name="remote_lock_confirm_title">确认锁定电脑？</string>
+    <string name="remote_lock_confirm_body">将立即锁定 %1$s 的桌面会话。</string>
+    <string name="remote_lock_confirm_yes">锁定</string>
+    <string name="remote_touchpad_title">触控板</string>
+    <string name="remote_touchpad_hint">单指移动 · 轻点左键 · 双指滚动 · 长按或双指点右键</string>
+    <string name="remote_touchpad_disabled">未获得指针控制权限</string>
+    <string name="remote_error_unauthorized">未获授权：请在电脑端开启允许远控</string>
+    <string name="remote_error_rate_limited">操作过于频繁，请稍后再试</string>
+    <string name="remote_error_privilege">电脑端正显示管理员窗口或锁屏界面，无法发送</string>
+    <string name="remote_error_not_supported">电脑端不支持此操作</string>
+    <string name="remote_error_platform">电脑端执行失败</string>
+    <string name="remote_error_generic">遥控指令失败</string>
 </resources>

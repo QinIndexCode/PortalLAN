@@ -11,6 +11,7 @@ import android.graphics.Color as AndroidColor
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -35,14 +36,18 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.*
@@ -52,10 +57,12 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.res.stringResource
@@ -67,10 +74,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.repeatOnLifecycle
 import dev.portallan.R
 import dev.portallan.ffi.FfiDeviceInfo
 import dev.portallan.ffi.FfiQrTicket
+import dev.portallan.ffi.FfiRemoteAck
+import dev.portallan.ffi.FfiRemoteCaps
 import dev.portallan.ffi.FfiSpaceSummary
 import dev.portallan.ffi.FfiSpeedLimit
 import dev.portallan.ffi.FfiTransferSummary
@@ -78,8 +88,10 @@ import dev.portallan.ffi.SasConfirmCallback
 import dev.portallan.i18n.AppLocales
 import dev.portallan.i18n.AppThemePrefs
 import dev.portallan.i18n.ProvidePortalLocale
+import dev.portallan.service.AppServicePrefs
 import dev.portallan.service.AppSpeedLimitPrefs
 import dev.portallan.service.IncomingSasPrompt
+import dev.portallan.service.PeerRemoteGrant
 import dev.portallan.service.PortalLanService
 import dev.portallan.service.SpeedLimitSetting
 import dev.portallan.ui.theme.LocalPortalPalette
@@ -87,6 +99,7 @@ import dev.portallan.ui.theme.PortalMark
 import dev.portallan.ui.theme.PortalPalette
 import dev.portallan.ui.theme.PortalTheme
 import dev.portallan.ui.theme.monoStyle
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -95,6 +108,8 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
 private data class RefreshSnapshot(
@@ -104,6 +119,7 @@ private data class RefreshSnapshot(
     val history: List<FfiTransferSummary>,
     val space: FfiSpaceSummary?,
     val speedLimits: Map<String, FfiSpeedLimit>,
+    val remoteCaps: Map<String, FfiRemoteCaps>,
 )
 
 class MainActivity : ComponentActivity() {
@@ -132,6 +148,9 @@ class MainActivity : ComponentActivity() {
 
         AppLocales.load(this)
         AppThemePrefs.load(this)
+        val standbyRestoreError = PortalLanService.restorePersistedStandbyIfNeeded(this)
+            .exceptionOrNull()
+            ?.let { it.message ?: it.javaClass.simpleName }
         setContent {
             val sysDark = isSystemInDarkTheme()
             val themeMode by AppThemePrefs.mode.collectAsState()
@@ -140,7 +159,8 @@ class MainActivity : ComponentActivity() {
                 PortalTheme(dark = dark) {
                     PortalLanApp(
                         dark = dark,
-                        onToggleTheme = { AppThemePrefs.setDark(this, !dark) }
+                        onToggleTheme = { AppThemePrefs.setDark(this, !dark) },
+                        initialStandbyRestoreError = standbyRestoreError,
                     )
                 }
             }
@@ -150,7 +170,11 @@ class MainActivity : ComponentActivity() {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun PortalLanApp(dark: Boolean, onToggleTheme: () -> Unit) {
+private fun PortalLanApp(
+    dark: Boolean,
+    onToggleTheme: () -> Unit,
+    initialStandbyRestoreError: String? = null,
+) {
     val ctx = LocalContext.current
     val p = LocalPortalPalette.current
     val scope = rememberCoroutineScope()
@@ -161,7 +185,9 @@ private fun PortalLanApp(dark: Boolean, onToggleTheme: () -> Unit) {
     var history by remember { mutableStateOf<List<FfiTransferSummary>>(emptyList()) }
     var space by remember { mutableStateOf<FfiSpaceSummary?>(null) }
     var speedLimits by remember { mutableStateOf<Map<String, FfiSpeedLimit>>(emptyMap()) }
+    var remoteCaps by remember { mutableStateOf<Map<String, FfiRemoteCaps>>(emptyMap()) }
     var speedSetting by remember { mutableStateOf(AppSpeedLimitPrefs.load(ctx)) }
+    var remoteTarget by remember { mutableStateOf<FfiDeviceInfo?>(null) }
 
     var qrTicket by remember { mutableStateOf<FfiQrTicket?>(null) }
     var pairRemaining by remember { mutableIntStateOf(0) }
@@ -178,6 +204,7 @@ private fun PortalLanApp(dark: Boolean, onToggleTheme: () -> Unit) {
     val incomingSasPrompt by PortalLanService.pendingSasPrompt.collectAsState()
     val outgoingSasPrompt by PortalLanService.outgoingSasPrompt.collectAsState()
     val peerSpeedLimitNotice by PortalLanService.peerSpeedLimitNotice.collectAsState()
+    val peerRemoteGrants by PortalLanService.peerRemoteGrants.collectAsState()
     var confirmUnpairTarget by remember { mutableStateOf<FfiDeviceInfo?>(null) }
     var confirmResetIdentity by remember { mutableStateOf(false) }
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -190,6 +217,12 @@ private fun PortalLanApp(dark: Boolean, onToggleTheme: () -> Unit) {
         if (toastMessage != null) {
             delay(2600)
             toastMessage = null
+        }
+    }
+
+    LaunchedEffect(initialStandbyRestoreError) {
+        if (!initialStandbyRestoreError.isNullOrBlank()) {
+            showToast(ctx.getString(R.string.toast_standby_failed, initialStandbyRestoreError))
         }
     }
 
@@ -211,7 +244,16 @@ private fun PortalLanApp(dark: Boolean, onToggleTheme: () -> Unit) {
                             ?.let { dev.deviceId to it }
                     }
                 }.toMap()
-                RefreshSnapshot(fp, lp, devs, hist, sp, limits)
+                val caps = devs.mapNotNull { dev ->
+                    if (!dev.online) {
+                        null
+                    } else {
+                        runCatching { client.getPeerRemoteCaps(dev.deviceId) }
+                            .getOrNull()
+                            ?.let { dev.deviceId to it }
+                    }
+                }.toMap()
+                RefreshSnapshot(fp, lp, devs, hist, sp, limits, caps)
             }
         }
         snapshot.onSuccess { snap ->
@@ -221,11 +263,34 @@ private fun PortalLanApp(dark: Boolean, onToggleTheme: () -> Unit) {
             history = snap.history
             space = snap.space
             speedLimits = snap.speedLimits
+            remoteCaps = snap.remoteCaps
         }
     }
 
     fun refreshAll() {
         scope.launch { refreshAllOnce() }
+    }
+
+    fun remoteAckErrorMessage(code: String?): String = when (code?.trim()?.lowercase(Locale.ROOT)) {
+        "unauthorized" -> ctx.getString(R.string.remote_error_unauthorized)
+        "rate_limited" -> ctx.getString(R.string.remote_error_rate_limited)
+        "ui_privilege_blocked" -> ctx.getString(R.string.remote_error_privilege)
+        "not_supported" -> ctx.getString(R.string.remote_error_not_supported)
+        "platform_error" -> ctx.getString(R.string.remote_error_platform)
+        else -> ctx.getString(R.string.remote_error_generic)
+    }
+
+    fun sendRemoteCommand(peerId: String, cmdKind: String) {
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching { PortalLanService.ensureClient(ctx).sendRemoteCmd(peerId, cmdKind) }
+            }
+            res.onFailure {
+                showToast(PortalLanService.rawErrorMessage(ctx, it))
+            }.onSuccess { ack: FfiRemoteAck ->
+                if (!ack.ok) showToast(remoteAckErrorMessage(ack.errorCode))
+            }
+        }
     }
 
     LaunchedEffect(peerSpeedLimitNotice?.id) {
@@ -421,43 +486,45 @@ private fun PortalLanApp(dark: Boolean, onToggleTheme: () -> Unit) {
                             PortalLanService.ACTION_STOP
                         }
                     }
-                    val started = runCatching {
-                        if (enable) {
+                    if (enable) {
+                        val started = runCatching {
                             ContextCompat.startForegroundService(ctx, intent)
-                        } else {
-                            ctx.startService(intent)
                         }
+                        started.fold(
+                            onSuccess = {
+                                AppServicePrefs.setStandbyEnabled(ctx, true)
+                                PortalLanService.setStandbyState(true)
+                                showToast(ctx.getString(R.string.toast_standby_on))
+                            },
+                            onFailure = {
+                                PortalLanService.setStandbyState(false)
+                                showToast(
+                                    ctx.getString(
+                                        R.string.toast_standby_failed,
+                                        it.message ?: ctx.getString(R.string.toast_unknown_error)
+                                    )
+                                )
+                            }
+                        )
+                    } else {
+                        AppServicePrefs.setStandbyEnabled(ctx, false)
+                        PortalLanService.setStandbyState(false)
+                        runCatching { ctx.startService(intent) }
+                        showToast(ctx.getString(R.string.toast_standby_off))
                     }
-                    started.fold(
-                        onSuccess = {
-                            PortalLanService.setStandbyState(enable)
-                            showToast(
-                                ctx.getString(
-                                    if (enable) R.string.toast_standby_on else R.string.toast_standby_off
-                                )
-                            )
-                        },
-                        onFailure = {
-                            PortalLanService.setStandbyState(false)
-                            showToast(
-                                ctx.getString(
-                                    R.string.toast_standby_failed,
-                                    it.message ?: ctx.getString(R.string.toast_unknown_error)
-                                )
-                            )
-                        }
-                    )
                 },
                 onToggleMcp = { enable ->
                     scope.launch {
                         val res = withContext(Dispatchers.IO) {
                             runCatching {
-                                val c = PortalLanService.ensureClient(ctx)
                                 if (enable) {
-                                    val info = c.startLocalMcp(41921u, emptyList())
+                                    val c = PortalLanService.ensureClient(ctx)
+                                    val info = c.startLocalMcp(PortalLanService.DEFAULT_LOCAL_MCP_PORT, emptyList())
                                     PortalLanService.setMcpState(info.url, info.token)
+                                    AppServicePrefs.setLocalMcpEnabled(ctx, true)
                                 } else {
-                                    c.stopLocalMcp()
+                                    AppServicePrefs.setLocalMcpEnabled(ctx, false)
+                                    PortalLanService.sharedClient?.stopLocalMcp()
                                     PortalLanService.setMcpState(null, null)
                                 }
                             }
@@ -725,6 +792,9 @@ private fun PortalLanApp(dark: Boolean, onToggleTheme: () -> Unit) {
                                 dev = dev,
                                 p = p,
                                 speedLimit = speedLimits[dev.deviceId],
+                                remoteCaps = remoteCaps[dev.deviceId],
+                                remoteGrant = peerRemoteGrants[dev.deviceId],
+                                onRemote = { remoteTarget = dev },
                                 onSendFile = {
                                     pickTarget.value = dev.deviceId
                                     filePicker.launch(arrayOf("*/*"))
@@ -1003,6 +1073,28 @@ private fun PortalLanApp(dark: Boolean, onToggleTheme: () -> Unit) {
                     }
                 }
                 Spacer(Modifier.height(18.dp))
+            }
+        }
+    }
+
+    // Remote control panel (requires online supported peer + active grant + scope).
+    remoteTarget?.let { target ->
+        val caps = remoteCaps[target.deviceId]
+        val grant = peerRemoteGrants[target.deviceId]
+        if (caps != null && grant?.allowed == true && grant.sessionActive && grant.scopes.isNotEmpty()) {
+            RemoteControlSheet(
+                peerId = target.deviceId,
+                alias = target.alias,
+                caps = caps,
+                scopes = grant.scopes,
+                p = p,
+                onDismiss = { remoteTarget = null },
+                onSendCmd = { cmdKind -> sendRemoteCommand(target.deviceId, cmdKind) },
+            )
+        } else {
+            LaunchedEffect(target.deviceId, caps, grant?.allowed) {
+                PortalLanService.releaseRemotePointer(target.deviceId)
+                remoteTarget = null
             }
         }
     }
@@ -1426,12 +1518,19 @@ private fun DeviceListCard(
     dev: FfiDeviceInfo,
     p: PortalPalette,
     speedLimit: FfiSpeedLimit?,
+    remoteCaps: FfiRemoteCaps?,
+    remoteGrant: PeerRemoteGrant?,
+    onRemote: () -> Unit,
     onSendFile: () -> Unit,
     onSendClipboard: () -> Unit,
     onToggleAgent: () -> Unit,
     onReconnect: () -> Unit,
     onRevoke: () -> Unit,
 ) {
+    val remoteSupported = dev.online && remoteCaps != null &&
+        (remoteCaps.media || remoteCaps.presentation || remoteCaps.power || remoteCaps.pointer)
+    val remoteAuthorized = remoteSupported && remoteGrant?.allowed == true &&
+        remoteGrant.sessionActive && remoteGrant.scopes.isNotEmpty()
     var menuOpen by remember { mutableStateOf(false) }
     Row(
         modifier = Modifier
@@ -1506,9 +1605,38 @@ private fun DeviceListCard(
                     SpeedLimitBadge(limit = speedLimit, p = p)
                 }
             }
+            if (remoteSupported && !remoteAuthorized) {
+                Text(
+                    stringResource(R.string.remote_need_allow),
+                    style = monoStyle(9.5f, p.inkTertiary),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
         }
 
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            if (remoteSupported) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(7.dp))
+                        .background(if (remoteAuthorized) p.canvas else p.tint)
+                        .border(
+                            1.dp,
+                            if (remoteAuthorized) p.borderStrong else p.border,
+                            RoundedCornerShape(7.dp)
+                        )
+                        .clickable(enabled = remoteAuthorized, onClick = onRemote)
+                        .padding(horizontal = 9.dp, vertical = 6.dp)
+                ) {
+                    Text(
+                        stringResource(R.string.remote_entry),
+                        color = if (remoteAuthorized) p.inkPrimary else p.inkTertiary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+            }
             Box(
                 modifier = Modifier
                     .clip(RoundedCornerShape(7.dp))
@@ -1689,9 +1817,20 @@ private fun SettingsScreen(
         }
 
         val ctx = LocalContext.current
+        val lifecycleOwner = LocalLifecycleOwner.current
         val currentLocaleTag by AppLocales.currentTag.collectAsState()
         val systemLabel = stringResource(R.string.language_system)
         var langMenuOpen by remember { mutableStateOf(false) }
+        var ignoringBatteryOpt by remember { mutableStateOf(isIgnoringBatteryOptimizations(ctx)) }
+        DisposableEffect(lifecycleOwner, ctx) {
+            val observer = LifecycleEventObserver { _, event ->
+                if (event == Lifecycle.Event.ON_RESUME) {
+                    ignoringBatteryOpt = isIgnoringBatteryOptimizations(ctx)
+                }
+            }
+            lifecycleOwner.lifecycle.addObserver(observer)
+            onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+        }
         val activeLangItem = AppLocales.supported.firstOrNull { it.tag == currentLocaleTag } ?: AppLocales.supported.first()
 
         LazyColumn(
@@ -1750,7 +1889,10 @@ private fun SettingsScreen(
                     HorizontalDivider(color = p.border, thickness = 1.dp)
                     SettingsActionRow(
                         title = stringResource(R.string.battery_title),
-                        subtitle = stringResource(R.string.battery_subtitle),
+                        subtitle = stringResource(
+                            if (ignoringBatteryOpt) R.string.battery_subtitle_allowed
+                            else R.string.battery_subtitle
+                        ),
                         icon = Icons.Outlined.BatteryChargingFull,
                         p = p,
                         onClick = onBatteryGuide
@@ -1859,6 +2001,378 @@ private fun SettingsScreen(
             }
 
             item { Spacer(Modifier.navigationBarsPadding()) }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun RemoteControlSheet(
+    peerId: String,
+    alias: String,
+    caps: FfiRemoteCaps,
+    scopes: Set<String>,
+    p: PortalPalette,
+    onDismiss: () -> Unit,
+    onSendCmd: (String) -> Unit,
+) {
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var confirmLock by remember { mutableStateOf(false) }
+    val mediaOn = caps.media && scopes.contains("media")
+    val presentationOn = caps.presentation && scopes.contains("presentation")
+    val powerOn = caps.power && scopes.contains("power")
+    val pointerOn = caps.pointer && scopes.contains("pointer")
+
+    DisposableEffect(lifecycleOwner, peerId) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE) {
+                PortalLanService.releaseRemotePointer(peerId)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            PortalLanService.releaseRemotePointer(peerId)
+        }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = {
+            PortalLanService.releaseRemotePointer(peerId)
+            onDismiss()
+        },
+        containerColor = p.surface,
+        dragHandle = { SheetHandle(p) },
+        shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 24.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    stringResource(R.string.remote_title, alias),
+                    color = p.inkPrimary,
+                    fontSize = 15.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            SectionLabel(stringResource(R.string.remote_section_media), p)
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    RemoteActionButton(
+                        stringResource(R.string.remote_media_prev),
+                        mediaOn,
+                        p,
+                        Modifier.weight(1f)
+                    ) { onSendCmd("media_prev") }
+                    RemoteActionButton(
+                        stringResource(R.string.remote_media_play_pause),
+                        mediaOn,
+                        p,
+                        Modifier.weight(1f)
+                    ) { onSendCmd("media_play_pause") }
+                    RemoteActionButton(
+                        stringResource(R.string.remote_media_next),
+                        mediaOn,
+                        p,
+                        Modifier.weight(1f)
+                    ) { onSendCmd("media_next") }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    RemoteActionButton(
+                        stringResource(R.string.remote_volume_mute),
+                        mediaOn,
+                        p,
+                        Modifier.weight(1f)
+                    ) { onSendCmd("volume_mute") }
+                    RemoteActionButton(
+                        stringResource(R.string.remote_volume_down),
+                        mediaOn,
+                        p,
+                        Modifier.weight(1f)
+                    ) { onSendCmd("volume_down") }
+                    RemoteActionButton(
+                        stringResource(R.string.remote_volume_up),
+                        mediaOn,
+                        p,
+                        Modifier.weight(1f)
+                    ) { onSendCmd("volume_up") }
+                }
+            }
+
+            SectionLabel(stringResource(R.string.remote_section_presentation), p)
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    RemoteActionButton(
+                        stringResource(R.string.remote_slide_prev),
+                        presentationOn,
+                        p,
+                        Modifier.weight(1f)
+                    ) { onSendCmd("slide_prev") }
+                    RemoteActionButton(
+                        stringResource(R.string.remote_slide_next),
+                        presentationOn,
+                        p,
+                        Modifier.weight(1f)
+                    ) { onSendCmd("slide_next") }
+                    RemoteActionButton(
+                        stringResource(R.string.remote_key_esc),
+                        presentationOn,
+                        p,
+                        Modifier.weight(1f)
+                    ) { onSendCmd("key_esc") }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    RemoteActionButton(
+                        stringResource(R.string.remote_key_space),
+                        presentationOn,
+                        p,
+                        Modifier.weight(1f)
+                    ) { onSendCmd("key_space") }
+                    RemoteActionButton(
+                        stringResource(R.string.remote_key_fullscreen),
+                        presentationOn,
+                        p,
+                        Modifier.weight(1f)
+                    ) { onSendCmd("key_fullscreen") }
+                }
+            }
+
+            SectionLabel(stringResource(R.string.remote_section_power), p)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                RemoteActionButton(
+                    stringResource(R.string.remote_power_screen_off),
+                    powerOn,
+                    p,
+                    Modifier.weight(1f)
+                ) { onSendCmd("screen_off") }
+                RemoteActionButton(
+                    stringResource(R.string.remote_power_lock),
+                    powerOn,
+                    p,
+                    Modifier.weight(1f)
+                ) { if (powerOn) confirmLock = true }
+            }
+
+            SectionLabel(stringResource(R.string.remote_touchpad_title), p)
+            RemoteTouchpad(peerId = peerId, enabled = pointerOn, p = p)
+            Text(
+                stringResource(R.string.remote_touchpad_hint),
+                style = monoStyle(9.5f, p.inkTertiary)
+            )
+            Spacer(Modifier.height(6.dp))
+        }
+    }
+
+    if (confirmLock) {
+        AlertDialog(
+            onDismissRequest = { confirmLock = false },
+            containerColor = p.surface,
+            title = {
+                Text(
+                    stringResource(R.string.remote_lock_confirm_title),
+                    color = p.inkPrimary,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            },
+            text = {
+                Text(
+                    stringResource(R.string.remote_lock_confirm_body, alias),
+                    color = p.inkSecondary,
+                    fontSize = 12.5.sp
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmLock = false
+                        onSendCmd("lock_work_station")
+                    }
+                ) {
+                    Text(
+                        stringResource(R.string.remote_lock_confirm_yes),
+                        color = p.ledError,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmLock = false }) {
+                    Text(stringResource(R.string.cancel), color = p.inkSecondary)
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun RemoteActionButton(
+    label: String,
+    enabled: Boolean,
+    p: PortalPalette,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier = modifier
+            .height(38.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (enabled) p.canvas else p.tint)
+            .border(1.dp, if (enabled) p.borderStrong else p.border, RoundedCornerShape(8.dp))
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 4.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            label,
+            color = if (enabled) p.inkPrimary else p.inkTertiary,
+            fontSize = 11.5.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            textAlign = TextAlign.Center
+        )
+    }
+}
+
+@Composable
+private fun RemoteTouchpad(peerId: String, enabled: Boolean, p: PortalPalette) {
+    val gestureModifier = if (enabled) {
+        Modifier.pointerInput(peerId, enabled) {
+            try {
+                awaitEachGesture {
+                    val touchSlop = viewConfiguration.touchSlop
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val startMs = System.currentTimeMillis()
+                    var lastCentroid = down.position
+                    var anchor = down.position
+                    var lastPointerCount = 1
+                    var maxPointers = 1
+                    var moved = false
+                    var scrolled = false
+                    var longPressSent = false
+                    var scrollAccumX = 0f
+                    var scrollAccumY = 0f
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val pressed = event.changes.filter { it.pressed }
+                            if (pressed.isEmpty()) break
+                            maxPointers = maxOf(maxPointers, pressed.size)
+                            val cx = pressed.sumOf { it.position.x.toDouble() }.toFloat() / pressed.size
+                            val cy = pressed.sumOf { it.position.y.toDouble() }.toFloat() / pressed.size
+                            val centroid = Offset(cx, cy)
+                            if (pressed.size != lastPointerCount) {
+                                // Finger down/up changes the centroid discontinuously; rebase without emitting motion.
+                                lastPointerCount = pressed.size
+                                lastCentroid = centroid
+                                anchor = centroid
+                                scrollAccumX = 0f
+                                scrollAccumY = 0f
+                                event.changes.forEach { it.consume() }
+                                continue
+                            }
+                            val delta = centroid - lastCentroid
+                            lastCentroid = centroid
+                            if (pressed.size >= 2) {
+                                if ((centroid - anchor).getDistance() > touchSlop) moved = true
+                                scrollAccumX += delta.x
+                                scrollAccumY += delta.y
+                                val stepsX = (scrollAccumX / 36f).toInt()
+                                val stepsY = (scrollAccumY / 36f).toInt()
+                                if (stepsX != 0 || stepsY != 0) {
+                                    scrollAccumX -= stepsX * 36f
+                                    scrollAccumY -= stepsY * 36f
+                                    scrolled = true
+                                    PortalLanService.sendRemotePointer(
+                                        peerId,
+                                        0,
+                                        0,
+                                        stepsX * 120,
+                                        stepsY * 120,
+                                        null
+                                    )
+                                }
+                            } else {
+                                if (!moved) {
+                                    if ((centroid - anchor).getDistance() > touchSlop) {
+                                        moved = true
+                                        // Emit the accumulated slop distance once so slow drags neither stall nor click.
+                                        val dx = (centroid.x - anchor.x).roundToInt()
+                                        val dy = (centroid.y - anchor.y).roundToInt()
+                                        if (dx != 0 || dy != 0) {
+                                            PortalLanService.sendRemotePointer(peerId, dx, dy, 0, 0, null)
+                                        }
+                                    }
+                                } else if (abs(delta.x) >= 0.5f || abs(delta.y) >= 0.5f) {
+                                    val dx = delta.x.roundToInt()
+                                    val dy = delta.y.roundToInt()
+                                    if (dx != 0 || dy != 0) {
+                                        PortalLanService.sendRemotePointer(peerId, dx, dy, 0, 0, null)
+                                    }
+                                }
+                            }
+                            if (pressed.size == 1 && !moved && !longPressSent &&
+                                System.currentTimeMillis() - startMs >= 480L
+                            ) {
+                                PortalLanService.sendRemotePointer(peerId, 0, 0, 0, 0, "right_click")
+                                longPressSent = true
+                            }
+                            event.changes.forEach { it.consume() }
+                        }
+                        if (!moved && !scrolled && !longPressSent) {
+                            val heldMs = System.currentTimeMillis() - startMs
+                            when {
+                                maxPointers >= 2 ->
+                                    PortalLanService.sendRemotePointer(peerId, 0, 0, 0, 0, "right_click")
+                                heldMs >= 480L ->
+                                    PortalLanService.sendRemotePointer(peerId, 0, 0, 0, 0, "right_click")
+                                else ->
+                                    PortalLanService.sendRemotePointer(peerId, 0, 0, 0, 0, "left_click")
+                            }
+                        }
+                    } catch (e: CancellationException) {
+                        // Only force-release if the gesture was cancelled mid-flight; normal
+                        // ACTION_UP must not wipe clicks/trailing motion from the pointer queue.
+                        PortalLanService.releaseRemotePointer(peerId)
+                        throw e
+                    }
+                }
+            } finally {
+                PortalLanService.releaseRemotePointer(peerId)
+            }
+        }
+    } else {
+        Modifier
+    }
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(168.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(p.canvas)
+            .border(1.dp, p.border, RoundedCornerShape(10.dp))
+            .then(gestureModifier),
+        contentAlignment = Alignment.Center
+    ) {
+        if (!enabled) {
+            Text(
+                stringResource(R.string.remote_touchpad_disabled),
+                style = monoStyle(10.5f, p.inkTertiary)
+            )
         }
     }
 }
@@ -2160,6 +2674,12 @@ private fun SheetHandle(p: PortalPalette) {
             .clip(RoundedCornerShape(99.dp))
             .background(p.borderStrong)
     )
+}
+
+private fun isIgnoringBatteryOptimizations(context: Context): Boolean {
+    val pm = context.applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        ?: return false
+    return pm.isIgnoringBatteryOptimizations(context.packageName)
 }
 
 private fun fmtBytes(bytes: Long): String {

@@ -278,3 +278,75 @@ fn ffi_speed_limit_five_modes_and_invalid_kind() {
 
     client.stop();
 }
+
+#[test]
+fn ffi_remote_control_validation_and_offline_errors() {
+    let cfg = tempfile::tempdir().unwrap();
+    let recv = tempfile::tempdir().unwrap();
+    let client = PortalLanClient::new(
+        "Android-Remote".into(),
+        cfg.path().display().to_string(),
+        recv.path().display().to_string(),
+        0,
+        0,
+        false,
+        Box::new(MemKeystore(Arc::new(Mutex::new(None)))),
+        Box::new(FakeSpace),
+        None,
+    )
+    .unwrap();
+
+    assert!(client.get_peer_remote_caps("no-such-peer".into()).is_none());
+
+    // Unknown command/button kinds are rejected before any session work.
+    let err = client
+        .send_remote_cmd("no-such-peer".into(), "shell".into())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("unsupported remote command") && err.contains("shell"),
+        "unexpected error: {err}"
+    );
+    let err = client
+        .send_remote_pointer(
+            "no-such-peer".into(),
+            0,
+            0,
+            0,
+            0,
+            Some("macro".into()),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("unsupported pointer button") && err.contains("macro"),
+        "unexpected error: {err}"
+    );
+
+    // Whitelisted values parse and then fail only because the peer is offline.
+    let err = client
+        .send_remote_cmd("no-such-peer".into(), "lock_work_station".into())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("peer offline"), "unexpected error: {err}");
+    let err = client
+        .send_remote_pointer(
+            "no-such-peer".into(),
+            1,
+            -2,
+            0,
+            0,
+            Some("release_all".into()),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("peer offline"), "unexpected error: {err}");
+    // Empty button string is treated as no button.
+    let err = client
+        .send_remote_pointer("no-such-peer".into(), 0, 0, 0, 0, Some("".into()))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("peer offline"), "unexpected error: {err}");
+
+    client.stop();
+}

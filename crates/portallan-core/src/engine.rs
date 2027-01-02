@@ -4,6 +4,7 @@ use crate::net::discovery::{should_initiate_ik, StealthDiscovery};
 use crate::net::nic::prioritized_candidate_ips;
 use crate::net::socket::{bind_tcp_listener, enable_tcp_keepalive};
 use crate::qr::QrPayload;
+use crate::remote::{audit_remote_event, RemoteControlContext, RemoteInputExecutor};
 use crate::storage::db::{
     now_unix, PairedDeviceRecord, PendingTransferRecord, ReceivePolicy, StateDb,
 };
@@ -20,7 +21,8 @@ use portallan_crypto::sas::{derive_discovery_key, derive_sas};
 use portallan_proto::frame::{Frame, FrameType};
 use portallan_proto::message::{
     decode_cbor, encode_cbor, DeviceKind, PairMode, PairResultMsg, PairStatus, PairSubmitMsg,
-    ReceiveDestination, SpeedLimitMode, TextAckMsg, TransferSource,
+    ReceiveDestination, RemoteAckMsg, RemoteCommand, RemoteControlCaps, RemoteGrantMsg,
+    RemotePointerMsg, RemoteScope, SpeedLimitMode, TextAckMsg, TransferSource,
 };
 use portallan_proto::{HandshakeMode, DEFAULT_TCP_PORT, OFFLINE_QUEUE_TTL_SECS, PAIR_WINDOW_SECS};
 use rand::RngCore;
@@ -155,6 +157,7 @@ pub struct PortalNode {
     listen_addr: Arc<Mutex<Option<SocketAddr>>>,
     shutdown_tx: broadcast::Sender<()>,
     speed_mode: Arc<std::sync::RwLock<SpeedLimitMode>>,
+    remote: Arc<RemoteControlContext>,
 }
 
 impl PortalNode {
@@ -198,6 +201,7 @@ impl PortalNode {
             listen_addr: Arc::new(Mutex::new(None)),
             shutdown_tx,
             speed_mode: Arc::new(std::sync::RwLock::new(SpeedLimitMode::Unlimited)),
+            remote: Arc::new(RemoteControlContext::new()),
         })
     }
 
@@ -286,6 +290,7 @@ impl PortalNode {
                     let ss_d = self.sessions.clone();
                     let ev_d = self.events.clone();
                     let sm_d = self.speed_mode.clone();
+                    let rm_d = self.remote.clone();
                     tokio::spawn(async move {
                         loop {
                             tokio::select! {
@@ -316,9 +321,10 @@ impl PortalNode {
                                                     let ss2 = ss_d.clone();
                                                     let ev2 = ev_d.clone();
                                                     let sm2 = sm_d.clone();
+                                                    let rm2 = rm_d.clone();
                                                     tokio::spawn(async move {
                                                         let _ = connect_paired_with(
-                                                            &id2, &db2, &st2, &lg2, &ss2, &ev2, &peer_id_hex, Some(addr), &sm2,
+                                                            &id2, &db2, &st2, &lg2, &ss2, &ev2, &peer_id_hex, Some(addr), &sm2, &rm2,
                                                         ).await;
                                                     });
                                                 }
@@ -343,6 +349,7 @@ impl PortalNode {
                     let ss_rc = self.sessions.clone();
                     let ev_rc = self.events.clone();
                     let sm_rc = self.speed_mode.clone();
+                    let rm_rc = self.remote.clone();
                     tokio::spawn(async move {
                         let mut fail_counts: HashMap<String, u32> = HashMap::new();
                         let mut next_try: HashMap<String, Instant> = HashMap::new();
@@ -375,7 +382,7 @@ impl PortalNode {
                                     continue;
                                 }
                                 match connect_paired_with(
-                                    &id_rc, &db_rc, &st_rc, &lg_rc, &ss_rc, &ev_rc, &peer.device_id, None, &sm_rc,
+                                    &id_rc, &db_rc, &st_rc, &lg_rc, &ss_rc, &ev_rc, &peer.device_id, None, &sm_rc, &rm_rc,
                                 ).await {
                                     Ok(()) => {
                                         fail_counts.remove(&peer.device_id);
@@ -422,6 +429,7 @@ impl PortalNode {
         let discovery = self.discovery.clone();
         let config = self.config.clone();
         let speed_mode = self.speed_mode.clone();
+        let remote = self.remote.clone();
 
         tokio::spawn(async move {
             loop {
@@ -450,9 +458,10 @@ impl PortalNode {
                         let dc = discovery.clone();
                         let cfg = config.clone();
                         let sm = speed_mode.clone();
+                        let rm = remote.clone();
                         tokio::spawn(async move {
                             if let Err(e) = handle_incoming_tcp(
-                                stream, remote_addr, port, cfg, id, v, vd, db2, st, lg, gt, ssem, ss, ev, dc, sm
+                                stream, remote_addr, port, cfg, id, v, vd, db2, st, lg, gt, ssem, ss, ev, dc, sm, rm
                             ).await {
                                 tracing::debug!("incoming TCP {remote_addr} rejected/failed: {e}");
                             }
@@ -623,6 +632,8 @@ impl PortalNode {
             agent_send_allowed: true,
             revoked: false,
             paired_at_unix: now_unix(),
+            remote_control_allowed: false,
+            remote_control_scopes: Vec::new(),
         };
         self.persist_paired_device(&rec, *disc_key).await?;
 
@@ -635,6 +646,7 @@ impl PortalNode {
             self.db.clone(),
             self.events.clone(),
             self.speed_mode.clone(),
+            self.remote.clone(),
         );
         install_session(&self.sessions, &self.db, &peer_id_hex, session.clone(), false).await;
         session
@@ -728,6 +740,8 @@ impl PortalNode {
             agent_send_allowed: true,
             revoked: false,
             paired_at_unix: now_unix(),
+            remote_control_allowed: false,
+            remote_control_scopes: Vec::new(),
         };
         self.persist_paired_device(&rec, *disc_key).await?;
 
@@ -740,6 +754,7 @@ impl PortalNode {
             self.db.clone(),
             self.events.clone(),
             self.speed_mode.clone(),
+            self.remote.clone(),
         );
         install_session(&self.sessions, &self.db, &peer_id_hex, session.clone(), false).await;
         session
@@ -781,8 +796,159 @@ impl PortalNode {
             peer_device_id,
             override_addr,
             &self.speed_mode,
+            &self.remote,
         )
         .await
+    }
+
+    /// Capabilities advertised by the local executor (empty means remote control unsupported).
+    pub fn remote_control_caps(&self) -> RemoteControlCaps {
+        self.remote.capabilities()
+    }
+
+    /// Hot-swaps the platform remote executor. The old executor releases any held inputs.
+    pub fn set_remote_executor(&self, executor: Arc<dyn RemoteInputExecutor>) {
+        self.remote.set_executor(executor);
+    }
+
+    /// Persists the remote-control policy for a peer, audits the change, and pushes a live
+    /// `RemoteGrant` to the peer when connected. Removing `Pointer` (or any revocation) releases
+    /// held inputs. Policy mutation and executor release are serialized with command execution.
+    pub async fn set_peer_remote_control(
+        &self,
+        peer_device_id: &str,
+        allowed: bool,
+        scopes: &[RemoteScope],
+    ) -> Result<(), CoreError> {
+        if self.db.get_paired_device(peer_device_id)?.is_none() {
+            return Err(CoreError::InvalidArgument("peer not paired".into()));
+        }
+        let keep_pointer = allowed && scopes.contains(&RemoteScope::Pointer);
+        {
+            let _gate = self.remote.exec_guard().await;
+            if allowed {
+                // Explicit re-enable after an emergency stop is safe because emergency stop also
+                // clears every persisted grant, so only this policy can be active.
+                self.remote.set_enabled(true);
+            }
+            self.db
+                .set_remote_control_policy(peer_device_id, allowed, scopes)?;
+            if !keep_pointer {
+                // Linearized under the execution gate: no in-flight pointer can re-press after this.
+                self.remote.release_all_held();
+            }
+        }
+        let scopes_text = RemoteScope::all()
+            .into_iter()
+            .filter(|s| scopes.contains(s))
+            .map(RemoteScope::as_str)
+            .collect::<Vec<_>>()
+            .join(",");
+        audit_remote_event(
+            &self.db,
+            peer_device_id,
+            "remote_grant",
+            Some(&scopes_text),
+            if allowed { "allow" } else { "deny" },
+            if allowed { "updated" } else { "revoked" },
+        );
+        if let Some(s) = self.get_active_session(peer_device_id).await {
+            s.push_local_remote_grant(Some(
+                if allowed { "policy_updated" } else { "revoked" }.to_string(),
+            ))
+            .await;
+        }
+        Ok(())
+    }
+
+    /// Emergency stop: disables the runtime remote-control switch, clears every persisted
+    /// remote-control grant (survives restart), releases all held inputs, and pushes an explicit
+    /// denial grant to every capable online peer.
+    pub async fn emergency_stop_remote_control(&self) {
+        {
+            let _gate = self.remote.exec_guard().await;
+            self.remote.emergency_stop();
+            match self.db.clear_all_remote_control() {
+                Ok(changed) => {
+                    audit_remote_event(
+                        &self.db,
+                        "all",
+                        "remote_emergency_stop",
+                        Some("all"),
+                        "deny",
+                        &format!("cleared:{changed}"),
+                    );
+                }
+                Err(e) => {
+                    // Runtime kill switch is already engaged; surface the persistence failure.
+                    tracing::error!("emergency stop failed to clear persisted remote grants: {e}");
+                }
+            }
+        }
+        let sessions: Vec<Arc<ActiveSession>> = self
+            .sessions
+            .lock()
+            .await
+            .values()
+            .cloned()
+            .collect();
+        for s in sessions {
+            if !s.is_closed() {
+                s.push_local_remote_grant(Some("emergency_stop".to_string()))
+                    .await;
+            }
+        }
+    }
+
+    pub async fn send_remote_cmd(
+        &self,
+        peer_device_id: &str,
+        cmd: RemoteCommand,
+    ) -> Result<RemoteAckMsg, CoreError> {
+        let s = self
+            .get_active_session(peer_device_id)
+            .await
+            .ok_or_else(|| CoreError::PeerOffline(peer_device_id.to_string()))?;
+        s.send_remote_cmd(cmd).await
+    }
+
+    pub async fn send_remote_pointer(
+        &self,
+        peer_device_id: &str,
+        event: RemotePointerMsg,
+    ) -> Result<(), CoreError> {
+        let s = self
+            .get_active_session(peer_device_id)
+            .await
+            .ok_or_else(|| CoreError::PeerOffline(peer_device_id.to_string()))?;
+        s.send_remote_pointer(event).await
+    }
+
+    /// Returns the peer's advertised remote-control capabilities if online and supported.
+    pub async fn get_peer_remote_caps(
+        &self,
+        peer_device_id: &str,
+    ) -> Option<RemoteControlCaps> {
+        self.get_active_session(peer_device_id)
+            .await
+            .and_then(|s| s.peer_remote_caps())
+    }
+
+    /// Returns the latest grant received from the peer (authorizing outbound remote control).
+    pub async fn get_peer_remote_grant(
+        &self,
+        peer_device_id: &str,
+    ) -> Option<RemoteGrantMsg> {
+        self.get_active_session(peer_device_id)
+            .await
+            .and_then(|s| s.peer_remote_grant())
+    }
+
+    /// Returns whether the active session currently allows the peer to remotely control us.
+    pub async fn is_remote_session_active(&self, peer_device_id: &str) -> bool {
+        self.get_active_session(peer_device_id)
+            .await
+            .is_some_and(|s| s.local_remote_session_active())
     }
 
     /// Returns the current local speed-limit preset.
@@ -1103,6 +1269,7 @@ impl PortalNode {
     }
 
     pub async fn shutdown(&self) {
+        self.remote.release_all_held();
         let _ = self.shutdown_tx.send(());
         let list: Vec<Arc<ActiveSession>> =
             self.sessions.lock().await.drain().map(|(_, s)| s).collect();
@@ -1219,6 +1386,7 @@ async fn connect_paired_with(
     peer_device_id: &str,
     override_addr: Option<SocketAddr>,
     speed_mode: &Arc<std::sync::RwLock<SpeedLimitMode>>,
+    remote: &Arc<RemoteControlContext>,
 ) -> Result<(), CoreError> {
     if let Some(sess) = sessions.lock().await.get(peer_device_id) {
         if !sess.is_closed() {
@@ -1273,6 +1441,7 @@ async fn connect_paired_with(
         db.clone(),
         events.clone(),
         speed_mode.clone(),
+        remote.clone(),
     );
     if !install_session(sessions, db, peer_device_id, session.clone(), true).await {
         return Err(CoreError::UntrustedPeer);
@@ -1299,6 +1468,7 @@ async fn handle_incoming_tcp(
     events: broadcast::Sender<NodeEvent>,
     discovery: Arc<Mutex<Option<Arc<StealthDiscovery>>>>,
     speed_mode: Arc<std::sync::RwLock<SpeedLimitMode>>,
+    remote: Arc<RemoteControlContext>,
 ) -> Result<(), CoreError> {
     let mode = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_handshake_mode(&mut stream))
         .await
@@ -1439,6 +1609,8 @@ async fn handle_incoming_tcp(
                 agent_send_allowed: true,
                 revoked: false,
                 paired_at_unix: now_unix(),
+                remote_control_allowed: false,
+                remote_control_scopes: Vec::new(),
             };
             commit_paired_device(&vault, &vault_data, &db, &discovery, &rec, *disc_key).await?;
 
@@ -1451,6 +1623,7 @@ async fn handle_incoming_tcp(
                 db.clone(),
                 events,
                 speed_mode,
+                remote,
             );
             install_session(&sessions, &db, &peer_id_hex, session, false).await;
             Ok(())
@@ -1509,6 +1682,7 @@ async fn handle_incoming_tcp(
                 events,
                 Some(first_frame),
                 speed_mode,
+                remote,
             );
             if !install_session(&sessions, &db, &peer_id_hex, session, true).await {
                 return Err(CoreError::UntrustedPeer);

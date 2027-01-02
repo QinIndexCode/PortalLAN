@@ -51,6 +51,10 @@ export const api = {
 
   setAgentSendAllowed: (deviceId: string, allowed: boolean) =>
     invoke<void>("set_agent_send_allowed", { deviceId, allowed }),
+  setPeerRemoteControl: (deviceId: string, allowed: boolean) =>
+    invoke<void>("set_peer_remote_control", { deviceId, allowed }),
+  emergencyStopRemoteControl: () =>
+    invoke<void>("emergency_stop_remote_control"),
   setReceivePolicy: (deviceId: string, policy: ReceivePolicy) =>
     invoke<void>("set_receive_policy", { deviceId, policy }),
   revokeDevice: (deviceId: string) =>

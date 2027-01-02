@@ -745,6 +745,8 @@ async fn regression_malicious_frames_and_active_cleanup_guard() {
         agent_send_allowed: true,
         revoked: false,
         paired_at_unix: 0,
+        remote_control_allowed: false,
+        remote_control_scopes: Vec::new(),
     };
     node_b.db().upsert_paired_device(&rec_a).unwrap();
 
@@ -1199,6 +1201,8 @@ async fn regression_receive_policy_and_offerless_file_open() {
             agent_send_allowed: true,
             revoked: false,
             paired_at_unix: 0,
+        remote_control_allowed: false,
+        remote_control_scopes: Vec::new(),
         })
         .unwrap();
     let mut tcp = tokio::net::TcpStream::connect(addr_b).await.unwrap();
@@ -1411,6 +1415,8 @@ async fn regression_inflight_cap_finalize_race_sink_bounds_and_overflow() {
             agent_send_allowed: true,
             revoked: false,
             paired_at_unix: 0,
+        remote_control_allowed: false,
+        remote_control_scopes: Vec::new(),
         })
         .unwrap();
     let mut tcp = tokio::net::TcpStream::connect(addr_b).await.unwrap();
@@ -1708,6 +1714,8 @@ async fn regression_superseded_exit_resume_bitmap_fallback_and_error_mapping() {
             agent_send_allowed: true,
             revoked: false,
             paired_at_unix: 0,
+        remote_control_allowed: false,
+        remote_control_scopes: Vec::new(),
         })
         .unwrap();
     }

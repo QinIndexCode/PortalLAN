@@ -10,6 +10,7 @@ import {
   Send,
   FolderUp,
   Inbox,
+  Gamepad2,
 } from "lucide-react";
 import type { PairedDeviceView } from "../types";
 import { formatShortRelTime } from "../lib/format";
@@ -26,6 +27,7 @@ interface DeviceCardProps {
   onPickForInbox: () => void;
   onSendClipboard: () => void;
   onToggleAgent: () => void;
+  onToggleRemote: () => void;
   onReconnect: () => void;
   onRevoke: () => void;
 }
@@ -41,6 +43,7 @@ export function DeviceCard({
   onPickForInbox,
   onSendClipboard,
   onToggleAgent,
+  onToggleRemote,
   onReconnect,
   onRevoke,
 }: DeviceCardProps) {
@@ -132,6 +135,17 @@ export function DeviceCard({
                   }}
                 >
                   MCP
+                </span>
+              )}
+              {device.online && device.remote_session_active && (
+                <span
+                  className="mono rounded-[4px] px-1 text-[9.5px] font-semibold leading-4"
+                  style={{
+                    color: "var(--led-error)",
+                    background: "var(--bg-tint)",
+                  }}
+                >
+                  {t("device.remoteBadge")}
                 </span>
               )}
             </div>
@@ -263,6 +277,16 @@ export function DeviceCard({
               >
                 <Bot size={13} strokeWidth={1.6} style={{ color: "var(--led-mcp)" }} />
                 {device.agent_send_allowed ? t("device.denyAgent") : t("device.allowAgent")}
+              </button>
+              <button
+                onClick={() => {
+                  setMenuOpen(false);
+                  onToggleRemote();
+                }}
+                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[12px] text-[var(--ink-primary)] hover:bg-[var(--bg-tint)]"
+              >
+                <Gamepad2 size={13} strokeWidth={1.6} />
+                {device.remote_control_allowed ? t("device.denyRemote") : t("device.allowRemote")}
               </button>
               <div className="my-1 border-t border-[var(--border)]" />
               <button

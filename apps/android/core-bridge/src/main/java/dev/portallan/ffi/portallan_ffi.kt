@@ -890,6 +890,12 @@ internal open class UniffiVTableCallbackInterfaceSasConfirmCallback(
 
 
 
+
+
+
+
+
+
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -936,6 +942,8 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_portallan_ffi_fn_method_portallanclient_get_effective_speed_limit(`ptr`: Pointer,`peerDeviceId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_portallan_ffi_fn_method_portallanclient_get_peer_remote_caps(`ptr`: Pointer,`peerDeviceId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_portallan_ffi_fn_method_portallanclient_get_speed_limit_mode(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_portallan_ffi_fn_method_portallanclient_list_history(`ptr`: Pointer,`limit`: Int,uniffi_out_err: UniffiRustCallStatus, 
@@ -962,6 +970,10 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_portallan_ffi_fn_method_portallanclient_send_local_file(`ptr`: Pointer,`peerDeviceId`: RustBuffer.ByValue,`localPath`: RustBuffer.ByValue,`relPath`: RustBuffer.ByValue,`destination`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_portallan_ffi_fn_method_portallanclient_send_remote_cmd(`ptr`: Pointer,`peerDeviceId`: RustBuffer.ByValue,`cmdKind`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_portallan_ffi_fn_method_portallanclient_send_remote_pointer(`ptr`: Pointer,`peerDeviceId`: RustBuffer.ByValue,`dx`: Short,`dy`: Short,`scrollX`: Short,`scrollY`: Short,`button`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
     fun uniffi_portallan_ffi_fn_method_portallanclient_send_text(`ptr`: Pointer,`peerDeviceId`: RustBuffer.ByValue,`text`: RustBuffer.ByValue,`asClipboard`: Byte,`source`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Byte
     fun uniffi_portallan_ffi_fn_method_portallanclient_set_agent_send_allowed(`ptr`: Pointer,`deviceId`: RustBuffer.ByValue,`allowed`: Byte,uniffi_out_err: UniffiRustCallStatus, 
@@ -1120,6 +1132,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_portallan_ffi_checksum_method_portallanclient_get_effective_speed_limit(
     ): Short
+    fun uniffi_portallan_ffi_checksum_method_portallanclient_get_peer_remote_caps(
+    ): Short
     fun uniffi_portallan_ffi_checksum_method_portallanclient_get_speed_limit_mode(
     ): Short
     fun uniffi_portallan_ffi_checksum_method_portallanclient_list_history(
@@ -1145,6 +1159,10 @@ internal interface UniffiLib : Library {
     fun uniffi_portallan_ffi_checksum_method_portallanclient_send_fd_stream(
     ): Short
     fun uniffi_portallan_ffi_checksum_method_portallanclient_send_local_file(
+    ): Short
+    fun uniffi_portallan_ffi_checksum_method_portallanclient_send_remote_cmd(
+    ): Short
+    fun uniffi_portallan_ffi_checksum_method_portallanclient_send_remote_pointer(
     ): Short
     fun uniffi_portallan_ffi_checksum_method_portallanclient_send_text(
     ): Short
@@ -1221,6 +1239,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_portallan_ffi_checksum_method_portallanclient_get_effective_speed_limit() != 16517.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_portallan_ffi_checksum_method_portallanclient_get_peer_remote_caps() != 36730.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_portallan_ffi_checksum_method_portallanclient_get_speed_limit_mode() != 31542.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1258,6 +1279,12 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_portallan_ffi_checksum_method_portallanclient_send_local_file() != 45156.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_portallan_ffi_checksum_method_portallanclient_send_remote_cmd() != 16695.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_portallan_ffi_checksum_method_portallanclient_send_remote_pointer() != 54467.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_portallan_ffi_checksum_method_portallanclient_send_text() != 233.toShort()) {
@@ -1378,6 +1405,29 @@ public object FfiConverterUShort: FfiConverter<UShort, Short> {
 
     override fun write(value: UShort, buf: ByteBuffer) {
         buf.putShort(value.toShort())
+    }
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterShort: FfiConverter<Short, Short> {
+    override fun lift(value: Short): Short {
+        return value
+    }
+
+    override fun read(buf: ByteBuffer): Short {
+        return buf.getShort()
+    }
+
+    override fun lower(value: Short): Short {
+        return value
+    }
+
+    override fun allocationSize(value: Short) = 2UL
+
+    override fun write(value: Short, buf: ByteBuffer) {
+        buf.putShort(value)
     }
 }
 
@@ -1755,6 +1805,11 @@ public interface PortalLanClientInterface {
      */
     fun `getEffectiveSpeedLimit`(`peerDeviceId`: kotlin.String): FfiSpeedLimit?
     
+    /**
+     * Returns the online peer's advertised remote-control capabilities (`None` if unsupported/offline).
+     */
+    fun `getPeerRemoteCaps`(`peerDeviceId`: kotlin.String): FfiRemoteCaps?
+    
     fun `getSpeedLimitMode`(): FfiSpeedLimitMode
     
     fun `listHistory`(`limit`: kotlin.UInt): List<FfiTransferSummary>
@@ -1786,6 +1841,16 @@ public interface PortalLanClientInterface {
     fun `sendFdStream`(`peerDeviceId`: kotlin.String, `fd`: kotlin.Int, `relPath`: kotlin.String, `totalSize`: kotlin.ULong?, `destination`: kotlin.String): FfiSendResult
     
     fun `sendLocalFile`(`peerDeviceId`: kotlin.String, `localPath`: kotlin.String, `relPath`: kotlin.String, `destination`: kotlin.String): FfiSendResult
+    
+    /**
+     * Sends a whitelisted remote command and returns the peer's acknowledgement.
+     */
+    fun `sendRemoteCmd`(`peerDeviceId`: kotlin.String, `cmdKind`: kotlin.String): FfiRemoteAck
+    
+    /**
+     * Queues a relative pointer event; pure movement is coalesced by the core session.
+     */
+    fun `sendRemotePointer`(`peerDeviceId`: kotlin.String, `dx`: kotlin.Short, `dy`: kotlin.Short, `scrollX`: kotlin.Short, `scrollY`: kotlin.Short, `button`: kotlin.String?)
     
     fun `sendText`(`peerDeviceId`: kotlin.String, `text`: kotlin.String, `asClipboard`: kotlin.Boolean, `source`: kotlin.String): kotlin.Boolean
     
@@ -2001,6 +2066,21 @@ open class PortalLanClient: Disposable, AutoCloseable, PortalLanClientInterface 
     }
     
 
+    
+    /**
+     * Returns the online peer's advertised remote-control capabilities (`None` if unsupported/offline).
+     */override fun `getPeerRemoteCaps`(`peerDeviceId`: kotlin.String): FfiRemoteCaps? {
+            return FfiConverterOptionalTypeFfiRemoteCaps.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_portallan_ffi_fn_method_portallanclient_get_peer_remote_caps(
+        it, FfiConverterString.lower(`peerDeviceId`),_status)
+}
+    }
+    )
+    }
+    
+
     override fun `getSpeedLimitMode`(): FfiSpeedLimitMode {
             return FfiConverterTypeFfiSpeedLimitMode.lift(
     callWithPointer {
@@ -2168,6 +2248,37 @@ open class PortalLanClient: Disposable, AutoCloseable, PortalLanClientInterface 
     }
     )
     }
+    
+
+    
+    /**
+     * Sends a whitelisted remote command and returns the peer's acknowledgement.
+     */
+    @Throws(FfiException::class)override fun `sendRemoteCmd`(`peerDeviceId`: kotlin.String, `cmdKind`: kotlin.String): FfiRemoteAck {
+            return FfiConverterTypeFfiRemoteAck.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_portallan_ffi_fn_method_portallanclient_send_remote_cmd(
+        it, FfiConverterString.lower(`peerDeviceId`),FfiConverterString.lower(`cmdKind`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Queues a relative pointer event; pure movement is coalesced by the core session.
+     */
+    @Throws(FfiException::class)override fun `sendRemotePointer`(`peerDeviceId`: kotlin.String, `dx`: kotlin.Short, `dy`: kotlin.Short, `scrollX`: kotlin.Short, `scrollY`: kotlin.Short, `button`: kotlin.String?)
+        = 
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_portallan_ffi_fn_method_portallanclient_send_remote_pointer(
+        it, FfiConverterString.lower(`peerDeviceId`),FfiConverterShort.lower(`dx`),FfiConverterShort.lower(`dy`),FfiConverterShort.lower(`scrollX`),FfiConverterShort.lower(`scrollY`),FfiConverterOptionalString.lower(`button`),_status)
+}
+    }
+    
     
 
     
@@ -2520,6 +2631,86 @@ public object FfiConverterTypeFfiQrTicket: FfiConverterRustBuffer<FfiQrTicket> {
             FfiConverterSequenceString.write(value.`candidateIps`, buf)
             FfiConverterUShort.write(value.`port`, buf)
             FfiConverterULong.write(value.`expiresAtUnix`, buf)
+    }
+}
+
+
+
+data class FfiRemoteAck (
+    var `ok`: kotlin.Boolean, 
+    /**
+     * "not_supported" | "unauthorized" | "rate_limited" | "ui_privilege_blocked" |
+     * "platform_error" | "invalid_input"; absent when `ok == true`.
+     */
+    var `errorCode`: kotlin.String?
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiRemoteAck: FfiConverterRustBuffer<FfiRemoteAck> {
+    override fun read(buf: ByteBuffer): FfiRemoteAck {
+        return FfiRemoteAck(
+            FfiConverterBoolean.read(buf),
+            FfiConverterOptionalString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiRemoteAck) = (
+            FfiConverterBoolean.allocationSize(value.`ok`) +
+            FfiConverterOptionalString.allocationSize(value.`errorCode`)
+    )
+
+    override fun write(value: FfiRemoteAck, buf: ByteBuffer) {
+            FfiConverterBoolean.write(value.`ok`, buf)
+            FfiConverterOptionalString.write(value.`errorCode`, buf)
+    }
+}
+
+
+
+data class FfiRemoteCaps (
+    var `media`: kotlin.Boolean, 
+    var `presentation`: kotlin.Boolean, 
+    var `power`: kotlin.Boolean, 
+    var `pointer`: kotlin.Boolean, 
+    var `textInput`: kotlin.Boolean
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiRemoteCaps: FfiConverterRustBuffer<FfiRemoteCaps> {
+    override fun read(buf: ByteBuffer): FfiRemoteCaps {
+        return FfiRemoteCaps(
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiRemoteCaps) = (
+            FfiConverterBoolean.allocationSize(value.`media`) +
+            FfiConverterBoolean.allocationSize(value.`presentation`) +
+            FfiConverterBoolean.allocationSize(value.`power`) +
+            FfiConverterBoolean.allocationSize(value.`pointer`) +
+            FfiConverterBoolean.allocationSize(value.`textInput`)
+    )
+
+    override fun write(value: FfiRemoteCaps, buf: ByteBuffer) {
+            FfiConverterBoolean.write(value.`media`, buf)
+            FfiConverterBoolean.write(value.`presentation`, buf)
+            FfiConverterBoolean.write(value.`power`, buf)
+            FfiConverterBoolean.write(value.`pointer`, buf)
+            FfiConverterBoolean.write(value.`textInput`, buf)
     }
 }
 
@@ -3301,6 +3492,38 @@ public object FfiConverterOptionalByteArray: FfiConverterRustBuffer<kotlin.ByteA
         } else {
             buf.put(1)
             FfiConverterByteArray.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalTypeFfiRemoteCaps: FfiConverterRustBuffer<FfiRemoteCaps?> {
+    override fun read(buf: ByteBuffer): FfiRemoteCaps? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeFfiRemoteCaps.read(buf)
+    }
+
+    override fun allocationSize(value: FfiRemoteCaps?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeFfiRemoteCaps.allocationSize(value)
+        }
+    }
+
+    override fun write(value: FfiRemoteCaps?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeFfiRemoteCaps.write(value, buf)
         }
     }
 }

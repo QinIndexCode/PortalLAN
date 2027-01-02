@@ -41,4 +41,6 @@ pub enum CoreError {
     InvalidArgument(String),
     #[error("all candidate addresses failed")]
     AllCandidatesFailed,
+    #[error("remote control not supported by peer")]
+    RemoteNotSupported,
 }

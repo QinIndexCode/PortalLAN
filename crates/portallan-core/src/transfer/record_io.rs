@@ -124,15 +124,25 @@ pub async fn write_handshake_msg(stream: &mut TcpStream, bytes: &[u8]) -> Result
 
 /// Sender half for a multiplexed encrypted session with a priority control lane
 /// so `REKEY`, `STREAM_CANCEL`, and `TEXT_MSG` cut ahead of bulk `DATA_SLICE` traffic.
+/// Low-frequency coalesced pointer frames use a separate bounded lane so they can never
+/// fill `ctrl_tx` or queue ahead of control frames.
 #[derive(Clone)]
 pub struct SessionWriter {
     ctrl_tx: mpsc::Sender<Frame>,
+    pointer_tx: mpsc::Sender<Frame>,
     data_tx: mpsc::Sender<Frame>,
 }
 
 impl SessionWriter {
     pub async fn send_ctrl(&self, frame: Frame) -> Result<(), CoreError> {
         self.ctrl_tx
+            .send(frame)
+            .await
+            .map_err(|_| CoreError::SessionClosed)
+    }
+
+    pub async fn send_pointer(&self, frame: Frame) -> Result<(), CoreError> {
+        self.pointer_tx
             .send(frame)
             .await
             .map_err(|_| CoreError::SessionClosed)
@@ -154,6 +164,7 @@ pub fn spawn_record_io(
     const IO_BUFFER_BYTES: usize = 256 * 1024;
     let transport = Arc::new(Mutex::new(transport));
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<Frame>(128);
+    let (pointer_tx, mut pointer_rx) = mpsc::channel::<Frame>(16);
     let (data_tx, mut data_rx) = mpsc::channel::<Frame>(256);
     let (incoming_tx, incoming_rx) = mpsc::channel::<Result<Frame, CoreError>>(256);
 
@@ -163,9 +174,10 @@ pub fn spawn_record_io(
         let mut w = BufWriter::with_capacity(IO_BUFFER_BYTES, write_half);
         let mut frame_buf: Vec<u8> = Vec::with_capacity(MAX_NOISE_RECORD_LEN + 2);
         loop {
-            let (frame_opt, from_ctrl) = tokio::select! {
+            let (frame_opt, flush_now) = tokio::select! {
                 biased;
                 c = ctrl_rx.recv() => (c, true),
+                p = pointer_rx.recv() => (p, true),
                 d = data_rx.recv() => (d, false),
             };
             let Some(frame) = frame_opt else {
@@ -217,9 +229,13 @@ pub fn spawn_record_io(
                     break;
                 }
             }
-            // Flush on control frames, idle lanes, and every rekey; bulk data batches until
-            // the buffer fills or the lanes drain.
-            if from_ctrl || is_rekey || auto_rekey || (ctrl_rx.is_empty() && data_rx.is_empty()) {
+            // Flush on control/pointer frames, idle lanes, and every rekey; bulk data batches
+            // until the buffer fills or the lanes drain.
+            if flush_now
+                || is_rekey
+                || auto_rekey
+                || (ctrl_rx.is_empty() && pointer_rx.is_empty() && data_rx.is_empty())
+            {
                 if w.flush().await.is_err() {
                     break;
                 }
@@ -254,5 +270,5 @@ pub fn spawn_record_io(
         }
     });
 
-    (SessionWriter { ctrl_tx, data_tx }, incoming_rx)
+    (SessionWriter { ctrl_tx, pointer_tx, data_tx }, incoming_rx)
 }

@@ -17,7 +17,9 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.util.Log
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import dev.portallan.R
 import dev.portallan.ffi.AndroidEventSink
 import dev.portallan.ffi.FfiEvent
@@ -39,6 +41,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -49,6 +52,137 @@ import java.net.NetworkInterface
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import org.json.JSONArray
+import org.json.JSONObject
+
+private sealed interface PointerPumpItem
+private class PointerPumpMove(
+    val peer: String,
+    var dx: Int,
+    var dy: Int,
+    var scrollX: Int,
+    var scrollY: Int,
+) : PointerPumpItem
+private class PointerPumpButton(
+    val peer: String,
+    val dx: Int,
+    val dy: Int,
+    val scrollX: Int,
+    val scrollY: Int,
+    val button: String,
+) : PointerPumpItem
+
+/**
+ * Bounded ordered pointer queue with move coalescing and a single daemon worker. Mirrors the Rust
+ * outbox so high-frequency touch events never accumulate unbounded Runnables in Java; ReleaseAll
+ * clears pending work and jumps to the head.
+ */
+private object RemotePointerPump {
+    private const val MAX_BUTTONS = 16
+    private const val MAX_ITEMS = 34
+    private val lock = Object()
+    private val items = ArrayDeque<PointerPumpItem>()
+    private var buttonCount = 0
+    private var worker: Thread? = null
+
+    private fun ensureWorkerLocked() {
+        if (worker != null) return
+        worker = Thread({ pumpLoop() }, "portallan-remote-pointer").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    fun move(peer: String, dx: Int, dy: Int, scrollX: Int, scrollY: Int) {
+        if (dx == 0 && dy == 0 && scrollX == 0 && scrollY == 0) return
+        synchronized(lock) {
+            val last = items.lastOrNull()
+            if (last is PointerPumpMove && last.peer == peer) {
+                last.dx = (last.dx + dx).coerceIn(-32768, 32767)
+                last.dy = (last.dy + dy).coerceIn(-32768, 32767)
+                last.scrollX = (last.scrollX + scrollX).coerceIn(-32768, 32767)
+                last.scrollY = (last.scrollY + scrollY).coerceIn(-32768, 32767)
+            } else {
+                if (items.size >= MAX_ITEMS) {
+                    Log.w("PortalLanRemote", "pointer queue full; dropping move segment")
+                    return
+                }
+                items.addLast(
+                    PointerPumpMove(
+                        peer,
+                        dx.coerceIn(-32768, 32767),
+                        dy.coerceIn(-32768, 32767),
+                        scrollX.coerceIn(-32768, 32767),
+                        scrollY.coerceIn(-32768, 32767),
+                    )
+                )
+            }
+            ensureWorkerLocked()
+            lock.notifyAll()
+        }
+    }
+
+    fun button(peer: String, dx: Int, dy: Int, scrollX: Int, scrollY: Int, label: String) {
+        synchronized(lock) {
+            if (label == "release_all") {
+                items.clear()
+                buttonCount = 0
+                items.addLast(PointerPumpButton(peer, 0, 0, 0, 0, label))
+            } else {
+                if (buttonCount >= MAX_BUTTONS || items.size >= MAX_ITEMS) {
+                    Log.w("PortalLanRemote", "remote pointer button queue full; refusing $label")
+                    return
+                }
+                items.addLast(PointerPumpButton(peer, dx, dy, scrollX, scrollY, label))
+                buttonCount++
+            }
+            ensureWorkerLocked()
+            lock.notifyAll()
+        }
+    }
+
+    private fun pumpLoop() {
+        while (true) {
+            val item = synchronized(lock) {
+                while (items.isEmpty()) {
+                    try {
+                        lock.wait()
+                    } catch (e: InterruptedException) {
+                        return
+                    }
+                }
+                val next = items.removeFirst()
+                if (next is PointerPumpButton && next.button != "release_all") {
+                    buttonCount = (buttonCount - 1).coerceAtLeast(0)
+                }
+                next
+            }
+            val client = PortalLanService.sharedClient ?: continue
+            runCatching {
+                when (item) {
+                    is PointerPumpMove -> client.sendRemotePointer(
+                        item.peer,
+                        item.dx.coerceIn(-32768, 32767).toShort(),
+                        item.dy.coerceIn(-32768, 32767).toShort(),
+                        item.scrollX.coerceIn(-32768, 32767).toShort(),
+                        item.scrollY.coerceIn(-32768, 32767).toShort(),
+                        null,
+                    )
+                    is PointerPumpButton -> client.sendRemotePointer(
+                        item.peer,
+                        item.dx.coerceIn(-32768, 32767).toShort(),
+                        item.dy.coerceIn(-32768, 32767).toShort(),
+                        item.scrollX.coerceIn(-32768, 32767).toShort(),
+                        item.scrollY.coerceIn(-32768, 32767).toShort(),
+                        item.button,
+                    )
+                }
+            }.onFailure {
+                Log.w("PortalLanRemote", "sendRemotePointer failed: ${it.message}")
+            }
+        }
+    }
+}
 
 data class IncomingSasPrompt(
     val sasCode: String,
@@ -61,6 +195,13 @@ data class PeerSpeedLimitNotice(
     val id: Long,
     val peerDeviceId: String,
     val effectiveBps: Long?,
+)
+
+/** Authorization grant sent by a peer allowing this device to remotely control it. */
+data class PeerRemoteGrant(
+    val allowed: Boolean,
+    val scopes: Set<String>,
+    val sessionActive: Boolean,
 )
 
 /**
@@ -140,6 +281,7 @@ class PortalLanService : Service() {
         const val EXTRA_DEST = "destination"
         const val EXTRA_URIS = "uris"
         const val EXTRA_TEXT = "shared_text"
+        const val DEFAULT_LOCAL_MCP_PORT: UShort = 41921u
 
         @Volatile
         var sharedClient: PortalLanClient? = null
@@ -172,6 +314,33 @@ class PortalLanService : Service() {
         private val _peerSpeedLimitNotice = MutableStateFlow<PeerSpeedLimitNotice?>(null)
         val peerSpeedLimitNotice: StateFlow<PeerSpeedLimitNotice?> = _peerSpeedLimitNotice
 
+        private val _peerRemoteGrants = MutableStateFlow<Map<String, PeerRemoteGrant>>(emptyMap())
+        val peerRemoteGrants: StateFlow<Map<String, PeerRemoteGrant>> = _peerRemoteGrants
+
+        /**
+         * Queues relative pointer input onto a dedicated FIFO worker so Compose gesture callbacks
+         * never block the main thread and ordering is preserved. `button` uses FFI names such as
+         * `release_all` / `left_click`.
+         */
+        fun sendRemotePointer(
+            peerDeviceId: String,
+            dx: Int,
+            dy: Int,
+            scrollX: Int,
+            scrollY: Int,
+            button: String?,
+        ) {
+            if (button == null) {
+                RemotePointerPump.move(peerDeviceId, dx, dy, scrollX, scrollY)
+            } else {
+                RemotePointerPump.button(peerDeviceId, dx, dy, scrollX, scrollY, button)
+            }
+        }
+
+        fun releaseRemotePointer(peerDeviceId: String) {
+            sendRemotePointer(peerDeviceId, 0, 0, 0, 0, "release_all")
+        }
+
         fun setStandbyState(enabled: Boolean) {
             synchronized(serviceLock) {
                 standbyEnabled = enabled
@@ -183,6 +352,22 @@ class PortalLanService : Service() {
             localMcpUrl = url
             localMcpToken = token
             _mcpRunningState.value = url != null
+        }
+
+        /**
+         * Restarts foreground standby when the user previously enabled it and the process restarted.
+         * Returns a failure only if the platform refuses starting the foreground service right now.
+         */
+        fun restorePersistedStandbyIfNeeded(context: Context): Result<Unit> {
+            val appCtx = context.applicationContext
+            if (!AppServicePrefs.isStandbyEnabled(appCtx)) return Result.success(Unit)
+            if (_standbyState.value) return Result.success(Unit)
+            val intent = Intent(appCtx, PortalLanService::class.java).apply {
+                action = ACTION_START_STANDBY
+            }
+            return runCatching {
+                ContextCompat.startForegroundService(appCtx, intent)
+            }
         }
 
         fun clearPendingSas(prompt: IncomingSasPrompt) {
@@ -205,7 +390,9 @@ class PortalLanService : Service() {
                     runCatching { client.stop() }
                 }
                 sharedClient = null
+                AppServicePrefs.setLocalMcpEnabled(appCtx, false)
                 setMcpState(null, null)
+                _peerRemoteGrants.value = emptyMap()
                 AndroidKeystoreVault.resetVault(appCtx)
                 val cfgDir = File(appCtx.noBackupFilesDir, "portallan-cfg")
                 listOf("state.db", "state.db-wal", "state.db-shm", "mcp.json").forEach { name ->
@@ -284,6 +471,33 @@ class PortalLanService : Service() {
                                         )
                                     }
                                 }
+                                "remote_grant_changed" -> {
+                                    val allowed = event.primaryText.trim().equals("true", ignoreCase = true)
+                                    val detail = runCatching { JSONObject(event.secondaryText.orEmpty()) }.getOrNull()
+                                    val localGrant = detail?.optBoolean("local_grant", false) ?: false
+                                    if (!localGrant) {
+                                        val scopes = mutableSetOf<String>()
+                                        val arr = detail?.optJSONArray("scopes")
+                                        if (arr is JSONArray) {
+                                            for (i in 0 until arr.length()) {
+                                                val s = arr.optString(i).trim().lowercase(Locale.ROOT)
+                                                if (s.isNotEmpty()) scopes.add(s)
+                                            }
+                                        }
+                                        val grant = PeerRemoteGrant(
+                                            allowed = allowed,
+                                            scopes = scopes,
+                                            sessionActive = detail?.optBoolean("session_active", false) ?: false,
+                                        )
+                                        _peerRemoteGrants.update { cur -> cur + (event.peerDeviceId to grant) }
+                                    }
+                                }
+                                "peer_connected" -> {
+                                    _peerRemoteGrants.update { cur -> cur - event.peerDeviceId }
+                                }
+                                "peer_disconnected" -> {
+                                    _peerRemoteGrants.update { cur -> cur - event.peerDeviceId }
+                                }
                                 "text_received" -> {
                                     val tooLarge = exceedsUtf8Limit(event.primaryText)
                                     if (event.asClipboard && !tooLarge) {
@@ -345,6 +559,14 @@ class PortalLanService : Service() {
                         }
                     })
                     client.start()
+                    if (AppServicePrefs.isLocalMcpEnabled(appCtx)) {
+                        runCatching {
+                            val info = client.startLocalMcp(DEFAULT_LOCAL_MCP_PORT, emptyList())
+                            setMcpState(info.url, info.token)
+                        }.onFailure {
+                            setMcpState(null, null)
+                        }
+                    }
                     Thread({
                         runCatching { MediaStorePublisher.cleanupStalePending(appCtx) }
                     }, "portallan-mediastore-cleanup").apply {
@@ -595,8 +817,6 @@ class PortalLanService : Service() {
                     standbyEnabled = false
                     _standbyState.value = false
                 }
-                sharedClient?.stopLocalMcp()
-                setMcpState(null, null)
                 synchronized(serviceLock) {
                     if (!destroyed && activeTransfers == 0 && !standbyEnabled) {
                         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -827,6 +1047,15 @@ class PortalLanService : Service() {
                 return START_NOT_STICKY
             }
             else -> {
+                if (intent?.action == null && !AppServicePrefs.isStandbyEnabled(this)) {
+                    synchronized(serviceLock) {
+                        if (startId > latestStartId) latestStartId = startId
+                        if (!destroyed && activeTransfers == 0 && !standbyEnabled) {
+                            stopSelfResult(latestStartId)
+                        }
+                    }
+                    return START_NOT_STICKY
+                }
                 val accepted = synchronized(serviceLock) {
                     if (startId > latestStartId) latestStartId = startId
                     if (destroyed) {

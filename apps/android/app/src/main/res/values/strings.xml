@@ -82,6 +82,7 @@
     <string name="standby_subtitle">Foreground service keeps screen-off receive reachable</string>
     <string name="battery_title">Disable Battery Optimization</string>
     <string name="battery_subtitle">Prevent OEM systems from freezing sockets while locked</string>
+    <string name="battery_subtitle_allowed">Unrestricted background allowed · tap to manage</string>
     <string name="probe_title">Probe Paired Devices Now</string>
     <string name="probe_subtitle">Holds MulticastLock only during active probe window</string>
 
@@ -174,4 +175,35 @@
     <string name="device_speed_cap_auto_val">Auto · ≤%1$s</string>
     <string name="toast_peer_speed_limit">%1$s set session speed limit to ≤%2$s</string>
     <string name="toast_peer_speed_limit_unlimited">%1$s removed the session speed limit</string>
+    <string name="remote_entry">Remote</string>
+    <string name="remote_title">Remote · %1$s</string>
+    <string name="remote_need_allow">Enable remote control on the PC</string>
+    <string name="remote_section_media">Media</string>
+    <string name="remote_section_presentation">Presentation</string>
+    <string name="remote_section_power">Power</string>
+    <string name="remote_media_prev">Prev</string>
+    <string name="remote_media_play_pause">Play/Pause</string>
+    <string name="remote_media_next">Next</string>
+    <string name="remote_volume_mute">Mute</string>
+    <string name="remote_volume_down">Vol -</string>
+    <string name="remote_volume_up">Vol +</string>
+    <string name="remote_slide_prev">Prev slide</string>
+    <string name="remote_slide_next">Next slide</string>
+    <string name="remote_key_esc">Esc</string>
+    <string name="remote_key_space">Space</string>
+    <string name="remote_key_fullscreen">Fullscreen (F11)</string>
+    <string name="remote_power_screen_off">Screen off</string>
+    <string name="remote_power_lock">Lock PC</string>
+    <string name="remote_lock_confirm_title">Lock the computer?</string>
+    <string name="remote_lock_confirm_body">This locks %1$s\'s desktop session immediately.</string>
+    <string name="remote_lock_confirm_yes">Lock</string>
+    <string name="remote_touchpad_title">Touchpad</string>
+    <string name="remote_touchpad_hint">Drag to move · Tap left click · Two-finger scroll · Long-press or two-finger tap right click</string>
+    <string name="remote_touchpad_disabled">Pointer control is not granted</string>
+    <string name="remote_error_unauthorized">Not authorized: enable remote control on the PC</string>
+    <string name="remote_error_rate_limited">Too many actions, try again shortly</string>
+    <string name="remote_error_privilege">The PC is showing an elevated window or lock screen; input blocked</string>
+    <string name="remote_error_not_supported">This action is not supported by the PC</string>
+    <string name="remote_error_platform">The PC failed to execute the action</string>
+    <string name="remote_error_generic">Remote command failed</string>
 </resources>

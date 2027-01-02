@@ -10,7 +10,10 @@ use portallan_core::{NodeConfig, NodeEvent, PortalNode};
 use portallan_crypto::identity::short_fingerprint_for_id;
 use portallan_crypto::{CryptoError, KeystoreVault, SecretVaultData};
 use portallan_mcp::{GuardPolicy, McpServer, McpServerHandle, McpState};
-use portallan_proto::message::{DeviceKind, ReceiveDestination, SpeedLimitMode, TransferSource};
+use portallan_proto::message::{
+    DeviceKind, PointerButtonAction, ReceiveDestination, RemoteCommand, RemoteControlCaps,
+    RemotePointerMsg, RemoteScope, SpeedLimitMode, TransferSource,
+};
 use portallan_proto::ORPHAN_PART_TTL_SECS;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -116,6 +119,23 @@ pub struct FfiSpeedLimit {
     pub effective_bps: Option<u64>,
     /// "unlimited" | "local" | "peer" | "both" | "auto"
     pub source: String,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiRemoteCaps {
+    pub media: bool,
+    pub presentation: bool,
+    pub power: bool,
+    pub pointer: bool,
+    pub text_input: bool,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiRemoteAck {
+    pub ok: bool,
+    /// "not_supported" | "unauthorized" | "rate_limited" | "ui_privilege_blocked" |
+    /// "platform_error" | "invalid_input"; absent when `ok == true`.
+    pub error_code: Option<String>,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -330,6 +350,53 @@ fn speed_source_to_str(source: SpeedLimitSource) -> String {
         SpeedLimitSource::Auto => "auto",
     }
     .to_string()
+}
+
+fn remote_caps_to_ffi(caps: RemoteControlCaps) -> FfiRemoteCaps {
+    FfiRemoteCaps {
+        media: caps.media,
+        presentation: caps.presentation,
+        power: caps.power,
+        pointer: caps.pointer,
+        text_input: caps.text_input,
+    }
+}
+
+fn remote_scope_to_str(scope: RemoteScope) -> &'static str {
+    match scope {
+        RemoteScope::Media => "media",
+        RemoteScope::Presentation => "presentation",
+        RemoteScope::Power => "power",
+        RemoteScope::Pointer => "pointer",
+    }
+}
+
+fn parse_remote_command(cmd_kind: &str) -> Result<RemoteCommand, FfiError> {
+    RemoteCommand::parse_strict(cmd_kind).ok_or_else(|| FfiError::Core {
+        msg: format!(
+            "unsupported remote command: '{}' (expected whitelisted RemoteCommand kind)",
+            cmd_kind.trim()
+        ),
+    })
+}
+
+fn parse_pointer_button(button: Option<String>) -> Result<Option<PointerButtonAction>, FfiError> {
+    match button {
+        None => Ok(None),
+        Some(raw) => {
+            if raw.trim().is_empty() {
+                return Ok(None);
+            }
+            PointerButtonAction::parse_strict(&raw)
+                .map(Some)
+                .ok_or_else(|| FfiError::Core {
+                    msg: format!(
+                        "unsupported pointer button: '{}' (expected left_down|left_up|left_click|right_click|middle_click|release_all)",
+                        raw.trim()
+                    ),
+                })
+        }
+    }
 }
 
 fn kind_to_str(k: DeviceKind) -> String {
@@ -580,12 +647,65 @@ impl PortalLanClient {
                         source: "user".into(),
                         as_clipboard: false,
                     },
+                    NodeEvent::RemoteGrantChanged {
+                        peer_device_id,
+                        local_grant,
+                        allowed,
+                        scopes,
+                        session_active,
+                        reason,
+                    } => {
+                        let scopes: Vec<&str> =
+                            scopes.iter().map(|s| remote_scope_to_str(*s)).collect();
+                        FfiEvent {
+                            kind: "remote_grant_changed".into(),
+                            peer_device_id,
+                            primary_text: allowed.to_string(),
+                            secondary_text: Some(
+                                serde_json::json!({
+                                    "local_grant": local_grant,
+                                    "scopes": scopes,
+                                    "session_active": session_active,
+                                    "reason": reason,
+                                })
+                                .to_string(),
+                            ),
+                            bytes: 0,
+                            destination: "default".into(),
+                            source: "user".into(),
+                            as_clipboard: false,
+                        }
+                    }
+                    NodeEvent::RemoteControlActivity {
+                        peer_device_id,
+                        command,
+                        ok,
+                    } => FfiEvent {
+                        kind: "remote_control_activity".into(),
+                        peer_device_id,
+                        primary_text: command,
+                        secondary_text: Some(ok.to_string()),
+                        bytes: 0,
+                        destination: "default".into(),
+                        source: "user".into(),
+                        as_clipboard: false,
+                    },
                 };
                 if let Some((ref fast_tx, ref file_tx)) = sink_lanes {
                     if ffi_ev.kind == "file_received" {
                         let _ = file_tx.send(ffi_ev);
                     } else if ffi_ev.kind != "rekey_completed" {
-                        let _ = fast_tx.try_send(ffi_ev);
+                        let critical = matches!(
+                            ffi_ev.kind.as_str(),
+                            "remote_grant_changed" | "peer_connected" | "peer_disconnected"
+                        );
+                        if critical {
+                            // Authorization/connection transitions must not be silently dropped
+                            // when the fast lane is momentarily full; apply backpressure instead.
+                            let _ = fast_tx.send(ffi_ev).await;
+                        } else {
+                            let _ = fast_tx.try_send(ffi_ev);
+                        }
                     }
                 } else if !has_sink {
                     let mut q = eq_bg.lock().unwrap_or_else(|e| e.into_inner());
@@ -776,6 +896,56 @@ impl PortalLanClient {
                 effective_bps,
                 source: speed_source_to_str(source),
             })
+    }
+
+    /// Sends a whitelisted remote command and returns the peer's acknowledgement.
+    pub fn send_remote_cmd(
+        &self,
+        peer_device_id: String,
+        cmd_kind: String,
+    ) -> Result<FfiRemoteAck, FfiError> {
+        let cmd = parse_remote_command(&cmd_kind)?;
+        let ack = self
+            .rt
+            .block_on(self.node.send_remote_cmd(&peer_device_id, cmd))
+            .map_err(|e| FfiError::Core { msg: e.to_string() })?;
+        Ok(FfiRemoteAck {
+            ok: ack.ok,
+            error_code: ack.error_code.map(|c| c.as_str().to_string()),
+        })
+    }
+
+    /// Queues a relative pointer event; pure movement is coalesced by the core session.
+    pub fn send_remote_pointer(
+        &self,
+        peer_device_id: String,
+        dx: i16,
+        dy: i16,
+        scroll_x: i16,
+        scroll_y: i16,
+        button: Option<String>,
+    ) -> Result<(), FfiError> {
+        let button = parse_pointer_button(button)?;
+        self.rt
+            .block_on(self.node.send_remote_pointer(
+                &peer_device_id,
+                RemotePointerMsg {
+                    seq: 0,
+                    dx,
+                    dy,
+                    scroll_x,
+                    scroll_y,
+                    button,
+                },
+            ))
+            .map_err(|e| FfiError::Core { msg: e.to_string() })
+    }
+
+    /// Returns the online peer's advertised remote-control capabilities (`None` if unsupported/offline).
+    pub fn get_peer_remote_caps(&self, peer_device_id: String) -> Option<FfiRemoteCaps> {
+        self.rt
+            .block_on(self.node.get_peer_remote_caps(&peer_device_id))
+            .map(remote_caps_to_ffi)
     }
 
     pub fn set_agent_send_allowed(&self, device_id: String, allowed: bool) -> Result<(), FfiError> {
